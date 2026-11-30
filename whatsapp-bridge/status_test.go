@@ -15,10 +15,10 @@ func TestStatusPage(t *testing.T) {
 		newPanel("tok", "", func() statusInfo { return s }, nil).page(w, httptest.NewRequest("GET", "/status", nil))
 		return w.Body.String()
 	}
-	if b := get(statusInfo{Connected: true, Account: maskAccount("5511900001234"), Messages: 3}); !strings.Contains(b, "Tudo certo") || !strings.Contains(b, "•••1234") || strings.Contains(b, "55119") || strings.Contains(b, "/qr.png") {
+	if b := get(statusInfo{Connected: true, Account: maskAccount("5511900001234"), Messages: 3}); !strings.Contains(b, "Tudo certo") || !strings.Contains(b, "•••1234") || strings.Contains(b, "55119") || strings.Contains(b, "data:image/png") {
 		t.Errorf("connected page wrong: %s", b)
 	}
-	if b := get(statusInfo{HasQR: true}); !strings.Contains(b, "Escaneie para conectar") || !strings.Contains(b, "/qr.png") {
+	if b := get(statusInfo{QR: []byte("png")}); !strings.Contains(b, "Escaneie para conectar") || !strings.Contains(b, `src="data:image/png;base64,cG5n"`) {
 		t.Errorf("qr page wrong: %s", b)
 	}
 	if b := get(statusInfo{}); !strings.Contains(b, "Preparando o código QR") {

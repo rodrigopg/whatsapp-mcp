@@ -11,8 +11,8 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
   internet pública).
 - **Auth obrigatória** quando não-loopback: `API_AUTH_TOKEN` — a bridge **recusa subir** se
   `BIND_ADDR` não é loopback e o token está vazio (fail-closed). Toda `/api/*` exige
-  `Authorization: Bearer <token>`; `/qr`/`/qr.png` continuam sem auth (é o próprio fluxo de
-  pareamento). MCP server lê o token equivalente via `WHATSAPP_API_AUTH_TOKEN`.
+  `Authorization: Bearer <token>`; `/`, `/qr` (redirects) and `/status` stay open without auth (the pairing
+  flow itself). The MCP server reads the matching token from `WHATSAPP_API_AUTH_TOKEN`.
 - **Múltiplas contas na mesma VPS**: rodar duas (ou mais) instâncias da bridge é só questão de
   diretório + porta (`WHATSAPP_BRIDGE_PORT`) + token diferentes por instância — cada uma seu
   próprio `store/`. Compartilhado entre instâncias do mesmo usuário: o guard de bridge ativa
@@ -76,9 +76,9 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
 
 ## QR / auth
 
-- Local (install.sh default): `http://localhost:8080/qr` no browser (PNG raw em `/qr.png`). macOS salva `store/whatsapp-qr.png` (0600, removido ao parear) e abre no Preview. QR renova a cada ~20s.
-- Bridge remota: `/qr`/`/qr.png` ficam **sempre sem auth** mesmo com `API_AUTH_TOKEN` setado (é o próprio fluxo de pareamento) — acessar via túnel SSH (`ssh -L 8080:<bind-addr>:<porta> <host>`) ou direto pela rede privada se sua máquina já estiver nela.
-- **Re-parear:** QR só é emitido no startup quando `client.Store.ID == nil` (sem sessão em `whatsapp.db`). Logout remoto apaga a sessão mas NÃO re-entra no loop de QR em runtime — `/qr` fica preso em "connected". Precisa reiniciar o processo (`kill <pid>`; systemd/launchd com restart automático religa sozinho). Logout pelo celular já zera `whatsmeow_device`; aí o bridge sobe limpo e gera QR.
+- One path only: `http://localhost:8080/status` (the panel embeds the QR as a `data:` URL while not paired; `/` and `/qr` redirect there). The QR lives in memory only, nothing is written to disk; the terminal still prints it as text. The QR rotates every ~20 s, the panel refreshes every 10 s.
+- Remote bridge: `/status` is **always open without auth** even with `API_AUTH_TOKEN` set (it is the pairing flow) — reach it through an SSH tunnel (`ssh -L 8080:<bind-addr>:<port> <host>`) or directly over the private network if your machine is on it.
+- **Re-pairing:** a QR is only issued at startup when `client.Store.ID == nil` (no session in `whatsapp.db`). A remote logout deletes the session but does NOT re-enter the QR loop at runtime, so `/status` shows no new QR. Restart the process (`kill <pid>`; systemd/launchd with auto-restart brings it back). A logout from the phone already clears `whatsmeow_device`; the bridge then starts clean and issues a QR.
 - History sync ao parear é limitado (poucas msgs/conversas recentes), não histórico completo — normal do multi-device. Backup `messages.db` antes (INSERT OR REPLACE pode sobrescrever).
 
 ## DNS GitHub (rede do Rodrigo)
