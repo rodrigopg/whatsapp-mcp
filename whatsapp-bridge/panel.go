@@ -95,7 +95,7 @@ func panelState(si statusInfo, now time.Time, stall time.Duration) string {
 		return "ok"
 	case !si.LoggedOutAt.IsZero():
 		return "loggedout"
-	case si.HasQR:
+	case si.HasQR():
 		return "qr"
 	case si.Stopped:
 		return "stopped"
@@ -516,7 +516,7 @@ var panelTmpl = template.Must(template.New("panel").Parse(`<!DOCTYPE html><html 
 {{else if eq .State "stopped"}}<section class="card banner t-bad"><span class="pill">Parado</span><p class="big">O WhatsApp recusou esta versão da bridge</p><p class="sub">É preciso atualizar a bridge. Suas mensagens antigas continuam disponíveis.</p>
 {{else if eq .State "offline"}}<section class="card banner t-bad"><span class="pill">Sem conexão</span><p class="big">Sem conexão com o WhatsApp</p><p class="sub">A bridge está tentando de novo sozinha.</p>
 {{else}}<section class="card banner t-info"><span class="pill">Aguardando</span><p class="big">Preparando o código QR</p><p class="sub">Esta página se atualiza sozinha.</p>{{end}}
-{{if .HasQR}}<div class="qr"><img src="/qr.png" width="220" height="220" alt="Código QR para conectar o WhatsApp">
+{{if .HasQR}}<div class="qr"><img src="{{.QRSrc}}" width="220" height="220" alt="Código QR para conectar o WhatsApp">
 <ol><li>No celular, abra o WhatsApp</li><li>Toque em <b>Aparelhos conectados</b></li><li>Toque em <b>Conectar um aparelho</b> e aponte para o código</li></ol></div>{{end}}
 {{if .Refresh}}<p class="fine">Esta página se atualiza sozinha a cada 10 s.</p>{{end}}
 {{if .CanReconnect}}{{if .Authed}}<form class="row" method="post" action="/status/reconnect"><button{{if eq .State "stall"}} class="hl"{{end}}>Reconectar</button><span class="hint">Não apaga nada e não pede QR de novo.</span></form>

@@ -20,7 +20,7 @@ Tier 0 also runs in GitHub Actions (`.github/workflows/ci.yml`, minus the docker
 
 `E2E_TOKEN` (generated), `E2E_A_PORT`, `E2E_B_PORT`, `E2E_A_PHONE`, `E2E_B_PHONE`, optionally `E2E_MODE`.
 
-Pair each account once: start the bridges, open `http://127.0.0.1:<E2E_A_PORT>/qr` and `.../<E2E_B_PORT>/qr`, and scan with WhatsApp (Linked Devices). Sessions persist in `.data/`, so this is a one-time step. Re-scanning forces a history re-sync; avoid it.
+Pair each account once: start the bridges, open `http://127.0.0.1:<E2E_A_PORT>/status` and `.../<E2E_B_PORT>/status`, and scan with WhatsApp (Linked Devices). Sessions persist in `.data/`, so this is a one-time step. Re-scanning forces a history re-sync; avoid it.
 
 ## Why things are gitignored
 
