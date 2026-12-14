@@ -125,12 +125,12 @@ Either engine: ask which language their voice notes are in and set `TRANSCRIPTIO
 
 Write the resulting `export VAR=value` lines to `<INSTALL_DIR>/transcription.env` — this file holds a live API key in plaintext, so create it with owner-only permissions from the start (e.g. `(umask 077; cat > "<INSTALL_DIR>/transcription.env" <<'EOF' ... EOF)`), not a default-mode write followed by a separate `chmod`. If the file already existed (reconfiguring), `chmod 600` it regardless of whether the content changed — an earlier install may have left it world-readable. `start-bridge.sh` already sources it if present — no other wiring needed. Tell the user transcription takes effect within ~5 minutes for new voice messages (the bridge's sweep interval).
 
-If there's any existing history synced (chats/messages already present — this is common, pairing pulls recent history), ask with AskUserQuestion whether to backfill transcriptions for existing audio now: "Yes, backfill now" / "Skip — I'll run it later". If yes, run it directly rather than just printing the command — `transcribe.py` does NOT auto-load `transcription.env` (only the bridge's own `start-bridge.sh` sources it), and it needs to know this account's actual bridge port to download audio (its own default is 8080, wrong for any account not on that port) and its store (the `WHATSAPP_STORE_DIR=` value in `<INSTALL_DIR>/start-bridge.sh`; empty means the default store):
+If there's any existing history synced (chats/messages already present — this is common, pairing pulls recent history), ask with AskUserQuestion whether to backfill transcriptions for existing audio now: "Yes, backfill now" / "Skip — I'll run it later". If yes, run it directly rather than just printing the command — `transcribe.py` does NOT auto-load `transcription.env` (only the bridge's own `start-bridge.sh` sources it), and it needs to know this account's actual bridge port to download audio (its own default is 8080, wrong for any account not on that port) and its store (the `WHATSAPP_STORE_DIR=` value in `<INSTALL_DIR>/start-bridge.sh`, copied as written: it is already shell-quoted, so do not wrap it in more quotes; an empty value means the default store):
 
 ```bash
 cd "<INSTALL_DIR>/whatsapp-mcp-server" && \
   set -a && source "<INSTALL_DIR>/transcription.env" && set +a && \
-  WHATSAPP_STORE_DIR="<store dir from start-bridge.sh>" WHATSAPP_BRIDGE_PORT="<resolved BRIDGE_PORT>" uv run transcribe.py
+  WHATSAPP_STORE_DIR=<value from start-bridge.sh> WHATSAPP_BRIDGE_PORT="<resolved BRIDGE_PORT>" uv run transcribe.py
 ```
 
 If this bridge's `BIND_ADDR` is non-loopback (`API_AUTH_TOKEN` required — see the REST API section above), also export `WHATSAPP_API_AUTH_TOKEN=<that same token>` before running the command above, or the download call 401s.

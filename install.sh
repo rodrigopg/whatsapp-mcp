@@ -139,7 +139,7 @@ if [[ -d "$OLD_STORE" && ! "$OLD_STORE" -ef "$STORE_TARGET" ]] &&
     printf '  rmdir -- %q\n' "$STORE_TARGET"
   fi
   printf '  mv -- %q %q\n' "$OLD_STORE" "$STORE_TARGET"
-  printf '  WHATSAPP_STORE_DIR=%q %q' "$STORE_TARGET" "$INSTALL_DIR/install.sh"
+  printf '  WHATSAPP_MCP_DIR=%q WHATSAPP_STORE_DIR=%q %q' "$INSTALL_DIR" "$STORE_TARGET" "$INSTALL_DIR/install.sh"
   [[ "${WITH_SERVICE:-0}" -eq 0 ]] || printf ' --service'
   [[ "${WITH_CODEX:-0}" -eq 0 ]] || printf ' --codex'
   printf '\n'

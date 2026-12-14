@@ -68,7 +68,7 @@ export WHATSAPP_STORE_DIR="$HOME/.local/share/whatsapp-mcp-store"
 mkdir -p "$(dirname "$WHATSAPP_STORE_DIR")"
 # The destination must not already exist.
 mv whatsapp-bridge/store "$WHATSAPP_STORE_DIR"
-WHATSAPP_STORE_DIR="$WHATSAPP_STORE_DIR" ./install.sh --service
+WHATSAPP_MCP_DIR="$PWD" WHATSAPP_STORE_DIR="$WHATSAPP_STORE_DIR" ./install.sh --service
 ```
 
 `install.sh` converts relative paths from the installation's `whatsapp-bridge/` directory to absolute paths and saves the value in `start-bridge.sh`, used by both launchd and systemd. Reinstalling without `WHATSAPP_STORE_DIR` preserves the launcher's saved value; an explicitly empty value selects the default store. If the destination is empty or absent and the previous store exists, the installer prints stop/move steps, leaves the launcher unchanged and skips service startup. After backing up and moving the store, rerun the installer with the destination set to update the launcher. It never moves a session automatically. Docker Compose keeps its store at `/app/whatsapp-bridge/store`, backed by `./data`; host `WHATSAPP_STORE_DIR` values do not change that mount.
