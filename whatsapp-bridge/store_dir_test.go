@@ -43,7 +43,7 @@ func TestStorePathDefaultKeepsLayout(t *testing.T) {
 		t.Errorf("storeDSN = %q", got)
 	}
 	for got, want := range map[string]string{
-		qrImagePath(): filepath.Join("store", "whatsapp-qr.png"), settingsPath(): filepath.Join("store", "settings.json"),
+		settingsPath():    filepath.Join("store", "settings.json"),
 		loggedOutMarker(): filepath.Join("store", "logged_out"),
 	} {
 		if got != want {
@@ -52,7 +52,7 @@ func TestStorePathDefaultKeepsLayout(t *testing.T) {
 	}
 }
 
-// Databases, settings, the logout marker, the pairing QR and chat media folders all live in the
+// Databases, settings, the logout marker and chat media folders all live in the
 // configured store, and nothing is created in the working directory's store/.
 func TestStoreDirHoldsEveryStoreFile(t *testing.T) {
 	external := filepath.Join(t.TempDir(), "external [data] #%")
@@ -117,9 +117,6 @@ func TestStoreDirHoldsEveryStoreFile(t *testing.T) {
 				t.Error("logout marker not read back from the store")
 			}
 			clearLoggedOut()
-			if got := qrImagePath(); got != filepath.Join(root, "whatsapp-qr.png") {
-				t.Errorf("qrImagePath() = %q", got)
-			}
 			if dir, err := chatMediaDir("5511@s.whatsapp.net"); err != nil || dir != filepath.Join(root, "5511@s.whatsapp.net") {
 				t.Errorf("chatMediaDir = %q, %v", dir, err)
 			}

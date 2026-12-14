@@ -34,6 +34,5 @@ func checkStoreDir() error {
 }
 
 // Files the bridge keeps in the store besides the databases and the chat media folders.
-func qrImagePath() string     { return storePath("whatsapp-qr.png") } // pairing QR, removed once paired
 func settingsPath() string    { return storePath("settings.json") }
 func loggedOutMarker() string { return storePath("logged_out") }
