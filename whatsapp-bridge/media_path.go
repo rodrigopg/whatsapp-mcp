@@ -14,9 +14,6 @@ import (
 // maxMediaBytes caps a file sent through media_path; the whole file is held in memory to upload.
 const maxMediaBytes = 100 << 20
 
-// qrImagePath is the pairing QR saved for convenience while pairing; removed once paired.
-const qrImagePath = "store/whatsapp-qr.png"
-
 // storeParts reports whether resolved lies inside the bridge's store directory and, if so, its
 // path components below it. Directories are compared by identity (os.SameFile), not by name, so
 // a different spelling of the same folder on a case-insensitive filesystem does not slip through.

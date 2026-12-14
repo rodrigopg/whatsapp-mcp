@@ -49,7 +49,7 @@ func hostName(hostport string) string {
 //     other than none/same-origin) is refused: the local API is for programs, and no legitimate
 //     client of it is a web page.
 //
-// /qr, /status and /healthz are not handled here (the panel has its own checks in panel.go).
+// /, /qr, /status and /healthz are not handled here (the panel has its own checks in panel.go).
 func apiGuard(token string, hosts map[string]bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/") {

@@ -10,7 +10,7 @@ Bridge Go (`whatsapp-bridge/main.go`) — conecta ao WhatsApp via whatsmeow, exp
 - **`API_AUTH_TOKEN`**: se `BIND_ADDR` não é `127.0.0.1`/`localhost`, o processo **recusa subir**
   sem essa env var setada (fail-closed, não fail-open). Quando setada, todo `/api/*` exige
   header `Authorization: Bearer <token>` (middleware `apiGuard` em `api_guard.go`, aplicado só em
-  `/api/*` — `/qr` e `/qr.png` ficam sempre abertos, é o próprio fluxo de pareamento).
+  `/api/*` — `/`, `/qr` (302 to `/status`) and `/status` are always open, they are the pairing flow).
 - **`apiGuard` is the single gate of `/api/*`** (wraps the mux in `startRESTServer`; never add a
   per-handler check instead). Token set: constant-time bearer compare -> 401, nothing else (a
   page cannot send the header; a Host rule there would only break `BIND_ADDR=0.0.0.0` reached by
@@ -64,7 +64,7 @@ Bridge Go (`whatsapp-bridge/main.go`) — conecta ao WhatsApp via whatsmeow, exp
   - Errors to the caller are a `mediaRefusal` (reason, no path) or one of three fixed texts; never return an `*os.PathError`.
   - Traps: `t.TempDir()` is inside the real temp root, so tests replace the `defaultMediaRoots` variable (`mediaFixture`). The e2e launchers set `MEDIA_ALLOWED_ROOTS` (native: `.media`; Docker: `/media`). Since the upload route, the current MCP server no longer sends `media_path` (only to a bridge that 404s `/api/send/file`), so the shared-temp-folder trap for converted/TTS audio applies to old clients only.
 - **Bytes over the API** (`media_transfer.go`), so a remote MCP server never needs a bridge path: `POST /api/send/file?recipient=&filename=[&message=]` with the raw file as body (no multipart: `ParseMultipartForm` spills big parts to the temp folder), `MaxBytesReader(maxMediaBytes)` -> 413, `checkUploadName` refuses non-plain names, bytes stay in memory, then `sendWhatsAppContent` (the media-free core `sendWhatsAppMessage` now calls after `readOutboundMedia`). `POST /api/download/file {message_id, chat_jid}` runs `downloadMedia` (DB lookup, `safeMediaPath`), opens `store/<jid>/<file>` through `openNoLinks`, streams it as `application/octet-stream` + nosniff + attachment, name in `X-Media-Filename` (`url.PathEscape`); errors are the fixed "Failed to download media" plus `reason: media_gone`. It is in `readOnlyAllowed`; `/api/send/file` is not. The MCP server falls back to the old routes on a 404 (bridge not yet rebuilt). Tests: `media_transfer_test.go`.
-- **Permissions**: `store/` and chat folders 0700, files 0600; `tightenStore()` fixes older installs at startup. The pairing QR image is `store/whatsapp-qr.png` (`qrImagePath`), removed on pairing.
+- **Permissions**: `store/` and chat folders 0700, files 0600; `tightenStore()` fixes older installs at startup. The pairing QR is never written to disk: `qrState.png` in memory, embedded by the panel as a `data:` URL (`statusInfo.QRSrc`).
 - Path de mídia prefixado com message ID: filename derivado do sync-time colidia (571 áudios → 87 paths únicos), cache devolvia bytes errados.
 - **Media retry** (recuperação de mídia expirada): `SendMediaRetryReceipt` → `events.MediaRetry` → `DecryptMediaRetryNotification` → `DownloadMediaWithPath`. History sync NÃO recupera (re-entrega as mesmas URLs mortas do CDN). Endpoint `/api/mediaretry`. Log contract estável: `MEDIA RETRY <id>: SUCCESS|NOTONPHONE|ERROR`.
 
