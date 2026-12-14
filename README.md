@@ -68,6 +68,7 @@ export WHATSAPP_STORE_DIR="$HOME/.local/share/whatsapp-mcp-store"
 mkdir -p "$(dirname "$WHATSAPP_STORE_DIR")"
 # The destination must not already exist.
 mv whatsapp-bridge/store "$WHATSAPP_STORE_DIR"
+# Installed on a port other than 8080? Add WHATSAPP_BRIDGE_PORT=<that port>, as on the first install.
 WHATSAPP_MCP_DIR="$PWD" WHATSAPP_STORE_DIR="$WHATSAPP_STORE_DIR" ./install.sh --service
 ```
 
