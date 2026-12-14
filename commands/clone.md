@@ -11,7 +11,7 @@ Turn the user's sent voice notes into a dataset for voice cloning or TTS fine-tu
 
 ## 1. Pick the account and the store
 
-If more than one `whatsapp*` account exists, ask which one holds the user's voice notes (default: the one with more sent audios). The store is the bridge's `store/` dir (has `messages.db` and one folder per chat), e.g. `~/whatsapp-mcp/whatsapp-bridge/store` on the VPS or `whatsapp-bridge/store` in a local checkout.
+If more than one `whatsapp*` account exists, ask which one holds the user's voice notes (default: the one with more sent audios). The store is the bridge's store dir (has `messages.db` and one folder per chat): the `WHATSAPP_STORE_DIR` the bridge runs with (installs save it in `start-bridge.sh`) or, when that is unset or empty, `whatsapp-bridge/store` in the checkout, e.g. `~/whatsapp-mcp/whatsapp-bridge/store` on the VPS.
 
 ## 2. Build
 
