@@ -144,6 +144,7 @@ func (st *settingsStore) update(change func(*settings)) error {
 var readOnlyAllowed = map[string]bool{
 	"/api/chats": true, "/api/chats/active": true, "/api/chat": true, "/api/chat/by_contact": true,
 	"/api/messages": true, "/api/message_context": true, "/api/sender_name": true,
+	"/api/events/wait": true, "/api/events/stream": true,
 	"/api/contacts/search": true, "/api/contacts/chats": true, "/api/contacts/last_interaction": true,
 	"/api/search_contacts": true, "/api/resolve_contact": true, "/api/is_on_whatsapp": true,
 	"/api/group_info": true, "/api/group_invite": true, "/api/poll_votes": true,

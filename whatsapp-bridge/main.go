@@ -954,6 +954,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	)
 	stored := err == nil
 	if err == nil {
+		publishLiveMessage(msg.Info, chatJID, name, sender, fullName, businessName, content, mediaType)
 		if chatErr := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp); chatErr != nil {
 			logger.Warnf("Failed to store chat: %v", chatErr)
 			stored = false
@@ -4021,6 +4022,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, super
 	registerFavoriteRoutes(messageStore.db, client)
 	registerSummaryRoute(messageStore.db, client)
 	registerDraftRoutes(messageStore, client)
+	registerEventRoutes(http.DefaultServeMux, eventRoutes{broker: &bridgeLiveEvents, messages: messageStore.db, client: client})
 	http.HandleFunc("/api/chat/delete", handleDeleteChat(client, messageStore))
 	http.HandleFunc("/api/chat/backfill", handleChatBackfill(client, messageStore))
 	http.HandleFunc("/api/appstate/resync", handleAppStateResync(client))

@@ -37,6 +37,12 @@ Bridge Go (`whatsapp-bridge/main.go`) — conecta ao WhatsApp via whatsmeow, exp
 - Timestamps de resposta usam offset explícito (`-03:00`), não `Z`/UTC — deliberado, pra
   compatibilizar com `datetime.fromisoformat` do Python <3.11.
 
+## Eventos de mensagens em tempo real
+
+- `events_wait.go` publica o evento live em memória quando `StoreMessage` retorna sucesso em `handleMessage`. O history sync fica disponível pelo SQLite. Há até 64 assinaturas simultâneas, com buffer de 64 eventos por assinatura. Um buffer cheio descarta eventos só para aquela assinatura.
+- `POST /api/events/wait` aceita `chat_jids`, `after` e `after_message_id`. Inscreve antes de consultar o SQLite por `julianday`, remove duplicatas por `(chat_jid, id)` na resposta e devolve `matched` ou `timeout`. Com `after_message_id`, inclui outros IDs no instante de `after`. `debounce_seconds` conta a partir da última mensagem aceita, dentro de `timeout_seconds` e `limit`.
+- `GET /api/events/stream` transmite SSE `message.received` e, com `include_from_me=true` ou `1`, `message.sent`. Aceita `chat_jid` repetido ou separado por vírgula e envia keepalive a cada 25 s. Ambos os endpoints resolvem LID e PN nos dois sentidos, passam pelos guards da API e funcionam em modo somente leitura.
+
 ## Captura de conteúdo
 
 - `extractTextContent` retorna captions de image/video/document (`GetCaption()`). Bug original: caption era dropado na escrita → busca não achava texto que existia. Caminho live e caminho de history-sync compartilham a função (antes o sync tinha extractor inline duplicado com o mesmo bug).
