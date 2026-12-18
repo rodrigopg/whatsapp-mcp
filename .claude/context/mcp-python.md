@@ -26,7 +26,7 @@ compartilhar filesystem.
 
 ## Tools expostas
 
-search_contacts, list_messages, list_chats, list_active_chats, list_matters, review_next_messages, morning_summary, create_chase_draft, list_chase_drafts, approve_chase_draft, discard_chase_draft, suggest_favorites, list_favorites, decide_favorite, record_matter, close_matter, reopen_matter, mark_reviewed, get_chat, get_direct_chat_by_contact, get_contact_chats, get_last_interaction, get_message_context, send_message, send_contact, send_file, send_audio_message, download_media, create_group, leave_group.
+search_contacts, list_messages, wait_for_messages, list_chats, list_active_chats, list_matters, review_next_messages, morning_summary, create_chase_draft, list_chase_drafts, approve_chase_draft, discard_chase_draft, suggest_favorites, list_favorites, decide_favorite, record_matter, close_matter, reopen_matter, mark_reviewed, get_chat, get_direct_chat_by_contact, get_contact_chats, get_last_interaction, get_message_context, send_message, send_contact, send_file, send_audio_message, download_media, create_group, leave_group.
 
 ## Endpoint da bridge + auth
 
@@ -38,11 +38,13 @@ search_contacts, list_messages, list_chats, list_active_chats, list_matters, rev
 
 ## Endpoints REST consumidos (todos POST, JSON body/response)
 
-`/api/chats`, `/api/messages`, `/api/message_context`, `/api/contacts/search`,
+`/api/chats`, `/api/messages`, `/api/events/wait`, `/api/message_context`, `/api/contacts/search`,
 `/api/contacts/chats`, `/api/contacts/last_interaction`, `/api/chat`, `/api/chat/by_contact`,
 `/api/sender_name` — implementados em `main.go`, que é o contrato. Timestamps vêm com offset
 explícito (ex. `-03:00`), não `Z` — `_parse_ts()` em `whatsapp.py` trata os dois formatos, mas
 não depender de `Z` sendo enviado.
+
+- `wait_for_messages` fica disponível em `MCP_READONLY=true`. A bridge resolve os aliases dos chats, recupera mensagens desde `after` e agrupa respostas com debounce. O timeout HTTP é `timeout_seconds + 15`. O MCP passa cada evento por `format_message` com o nome do remetente recebido no próprio evento.
 
 ## Config no cliente
 

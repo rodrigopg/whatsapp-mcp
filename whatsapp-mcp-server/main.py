@@ -12,6 +12,7 @@ from oauth import install_oauth_routes, oauth_from_env
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
+    wait_for_messages as whatsapp_wait_for_messages,
     list_chats as whatsapp_list_chats,
     list_active_chats as whatsapp_list_active_chats,
     get_chat as whatsapp_get_chat,
@@ -156,6 +157,42 @@ def list_messages(
         context_after=context_after
     )
     return messages
+
+@read_tool
+def wait_for_messages(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+) -> str:
+    """Wait in real time for incoming WhatsApp replies without polling.
+
+    The bridge resolves @lid and @s.whatsapp.net aliases automatically. Before calling
+    `send_message`, set `after` at least one second in the past to catch replies that
+    arrive between sending and starting the wait. `debounce_seconds` batches replies sent
+    in several short messages. Returns formatted messages or a timeout summary.
+
+    Args:
+        chat_jids: Up to 50 chat JIDs. Omit or pass an empty list to watch all chats.
+        after: RFC3339 catch-up timestamp with timezone. Omit to wait for new events.
+        after_message_id: Skip this message ID. With `after`, include other matches at that timestamp.
+        debounce_seconds: Seconds of quiet before returning a batch (0–300, default 15).
+        timeout_seconds: Maximum wait in seconds (1–3600, default 300).
+        include_from_me: Include your own messages (default False).
+        limit: Maximum messages to return (1–50, default 20).
+    """
+    return whatsapp_wait_for_messages(
+        chat_jids=chat_jids,
+        after=after,
+        after_message_id=after_message_id,
+        debounce_seconds=debounce_seconds,
+        timeout_seconds=timeout_seconds,
+        include_from_me=include_from_me,
+        limit=limit,
+    )
 
 @read_tool
 def list_chats(
