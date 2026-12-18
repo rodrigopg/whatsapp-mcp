@@ -12,7 +12,7 @@ from oauth import install_oauth_routes, oauth_from_env
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
-    wait_for_messages as whatsapp_wait_for_messages,
+    wait_for_messages_async as whatsapp_wait_for_messages_async,
     list_chats as whatsapp_list_chats,
     list_active_chats as whatsapp_list_active_chats,
     get_chat as whatsapp_get_chat,
@@ -92,7 +92,7 @@ def read_tool(fn):
     # readOnlyHint lets Claude and ChatGPT skip the "this changes something" confirmation for pure reads.
     # structured_output=False: the return hints are loose (strings, dataclasses), so the SDK must not validate against them.
     mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False),
-             structured_output=False)(_threaded_tool(fn))
+             structured_output=False)(fn if asyncio.iscoroutinefunction(fn) else _threaded_tool(fn))
     return fn
 
 
@@ -159,7 +159,7 @@ def list_messages(
     return messages
 
 @read_tool
-def wait_for_messages(
+async def wait_for_messages(
     chat_jids: Optional[List[str]] = None,
     after: Optional[str] = None,
     after_message_id: Optional[str] = None,
@@ -167,6 +167,7 @@ def wait_for_messages(
     timeout_seconds: int = 300,
     include_from_me: bool = False,
     limit: int = 20,
+    after_chat_jid: Optional[str] = None,
 ) -> str:
     """Wait in real time for incoming WhatsApp replies without polling.
 
@@ -177,14 +178,15 @@ def wait_for_messages(
 
     Args:
         chat_jids: Up to 50 chat JIDs. Omit or pass an empty list to watch all chats.
-        after: RFC3339 catch-up timestamp with timezone. Omit to wait for new events.
-        after_message_id: Skip this message ID. With `after`, include other matches at that timestamp.
+        after: RFC3339 catch-up timestamp with timezone, used when there is no stored cursor.
+        after_message_id: Resume after the stored message in timestamp, chat JID and message ID order.
+        after_chat_jid: Chat JID of the cursor message. Pass it when the same ID exists in multiple chats.
         debounce_seconds: Seconds of quiet before returning a batch (0–300, default 15).
         timeout_seconds: Maximum wait in seconds (1–3600, default 300).
         include_from_me: Include your own messages (default False).
         limit: Maximum messages to return (1–50, default 20).
     """
-    return whatsapp_wait_for_messages(
+    return await whatsapp_wait_for_messages_async(
         chat_jids=chat_jids,
         after=after,
         after_message_id=after_message_id,
@@ -192,6 +194,7 @@ def wait_for_messages(
         timeout_seconds=timeout_seconds,
         include_from_me=include_from_me,
         limit=limit,
+        after_chat_jid=after_chat_jid,
     )
 
 @read_tool

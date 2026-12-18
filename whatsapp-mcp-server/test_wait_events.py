@@ -1,8 +1,9 @@
 import asyncio
+import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
-import requests
+import httpx
 
 import whatsapp
 from test_mcp_modes import load_main
@@ -13,8 +14,9 @@ class WaitForMessages(unittest.TestCase):
     lid = "10002@lid"
 
     def setUp(self):
-        self.post = self.enterContext(patch.object(whatsapp.requests, "post"))
-        self.response = self.post.return_value
+        self.post = self.enterContext(patch.object(httpx.AsyncClient, "post", new_callable=AsyncMock))
+        self.response = Mock(spec=httpx.Response)
+        self.post.return_value = self.response
         self.response.status_code = 200
         self.response.json.return_value = {
             "success": True,
@@ -77,6 +79,7 @@ class WaitForMessages(unittest.TestCase):
             "chat_jids": [self.chat_jid, self.lid],
             "after": "2026-12-18T17:00:00-03:00",
             "after_message_id": "CURSOR",
+            "after_chat_jid": self.chat_jid,
             "debounce_seconds": 0,
             "timeout_seconds": 3600,
             "include_from_me": True,
@@ -88,7 +91,7 @@ class WaitForMessages(unittest.TestCase):
         ):
             whatsapp.wait_for_messages(**payload)
 
-        self.post.assert_called_once_with(
+        self.post.assert_awaited_once_with(
             "http://bridge.test:8081/api/events/wait",
             json=payload,
             headers={"Authorization": "Bearer fixture-token"},
@@ -123,14 +126,11 @@ class WaitForMessages(unittest.TestCase):
         self.response.json.assert_not_called()
 
     def test_socket_timeout_is_a_bridge_failure(self):
-        self.post.side_effect = requests.Timeout
+        self.post.side_effect = httpx.ReadTimeout("fixture timeout")
         with self.assertRaisesRegex(whatsapp.BridgeError, "Bridge request timed out"):
             whatsapp.wait_for_messages()
 
     def test_mcp_tool_is_read_only_and_calls_the_bridge_in_both_modes(self):
-        async def run_inline(func, *args, **kwargs):
-            return func(*args, **kwargs)
-
         for env in ({}, {"MCP_READONLY": "true"}):
             with self.subTest(env=env):
                 mod = load_main(**env)
@@ -138,11 +138,11 @@ class WaitForMessages(unittest.TestCase):
                 self.assertTrue(tools["wait_for_messages"].annotations.readOnlyHint)
                 self.post.reset_mock()
 
-                with patch.object(mod.asyncio, "to_thread", side_effect=run_inline):
+                with patch.object(mod.asyncio, "to_thread", side_effect=AssertionError("wait used a worker thread")):
                     result = asyncio.run(mod.mcp.call_tool("wait_for_messages", {"timeout_seconds": 1}))
 
                 self.assertEqual(result[0].text, "No new messages received before timeout (1s). Watched chats: all chats")
-                self.post.assert_called_once()
+                self.post.assert_awaited_once()
                 self.assertEqual(self.post.call_args.kwargs["json"], {
                     "chat_jids": None,
                     "after": None,
@@ -152,3 +152,90 @@ class WaitForMessages(unittest.TestCase):
                     "include_from_me": False,
                     "limit": 20,
                 })
+
+
+class CancellableWaitForMessages(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.mod = load_main()
+        self.started = asyncio.Queue()
+        self.disconnected = asyncio.Queue()
+
+    async def handle_bridge_request(self, reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            request, *fields = headers.lower().split(b"\r\n")
+            self.assertTrue(request.startswith(b"post /api/events/wait "))
+            lengths = [line.partition(b":")[2] for line in fields if line.startswith(b"content-length:")]
+            await reader.readexactly(int(lengths[0]))
+            self.started.put_nowait(None)
+            # Hold the response open until the client closes the socket.
+            if await reader.read() == b"":
+                self.disconnected.put_nowait(None)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def start_waits(self, count):
+        tasks = [
+            asyncio.create_task(self.mod.mcp.call_tool("wait_for_messages", {"timeout_seconds": 30}))
+            for _ in range(count)
+        ]
+        self.addAsyncCleanup(self.cancel_waits, tasks)
+        for _ in tasks:
+            await asyncio.wait_for(self.started.get(), 5)
+        return tasks
+
+    async def cancel_waits(self, tasks):
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_25_waits_leave_a_worker_available_for_list_chats(self):
+        client_factory = httpx.AsyncClient
+
+        async def wait_at_bridge(request):
+            self.assertEqual(request.url.path, "/api/events/wait")
+            self.started.put_nowait(None)
+            try:
+                await asyncio.Future()
+            finally:
+                self.disconnected.put_nowait(None)
+
+        def new_client(**kwargs):
+            return client_factory(transport=httpx.MockTransport(wait_at_bridge), **kwargs)
+
+        async def run_worker(func, *args, **kwargs):
+            self.assertIs(func, self.mod.list_chats)
+            return func(*args, **kwargs)
+
+        self.enterContext(patch.object(whatsapp.httpx, "AsyncClient", side_effect=new_client))
+        worker = self.enterContext(patch.object(self.mod.asyncio, "to_thread", side_effect=run_worker))
+        self.enterContext(patch.object(self.mod, "whatsapp_list_chats", return_value=[]))
+        tasks = await self.start_waits(25)
+
+        await asyncio.wait_for(self.mod.mcp.call_tool("list_chats", {}), 2)
+
+        worker.assert_awaited_once()
+        self.assertTrue(all(not task.done() for task in tasks))
+        tasks[0].cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(tasks[0], 2)
+        await asyncio.wait_for(self.disconnected.get(), 2)
+
+    async def test_cancellation_closes_the_http_connection_before_timeout(self):
+        try:
+            listener = self.enterContext(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            listener.bind(("127.0.0.1", 0))
+        except PermissionError:
+            self.skipTest("sandbox cannot open a loopback listener")
+        server = await asyncio.start_server(self.handle_bridge_request, sock=listener)
+        await self.enterAsyncContext(server)
+        port = server.sockets[0].getsockname()[1]
+        self.enterContext(patch.object(whatsapp, "WHATSAPP_API_BASE_URL", f"http://127.0.0.1:{port}/api"))
+        self.enterContext(patch.dict("os.environ", {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}))
+        task, = await self.start_waits(1)
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(self.disconnected.get(), 2)

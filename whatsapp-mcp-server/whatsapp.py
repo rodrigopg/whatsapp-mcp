@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import unicodedata
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict, Any
 import os
+import httpx
 import requests
 import json
 import tempfile
@@ -74,6 +76,10 @@ def _api_post(path: str, payload: dict, timeout: int = REQUEST_TIMEOUT) -> dict:
     except requests.RequestException:
         raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
 
+    return _bridge_json(response)
+
+
+def _bridge_json(response: requests.Response | httpx.Response) -> dict:
     if response.status_code == 401:
         raise BridgeError("Bridge authentication failed (HTTP 401); check WHATSAPP_API_AUTH_TOKEN")
     if response.status_code != 200:
@@ -315,8 +321,32 @@ def wait_for_messages(
     timeout_seconds: int = 300,
     include_from_me: bool = False,
     limit: int = 20,
+    after_chat_jid: Optional[str] = None,
 ) -> str:
-    """Wait for a batch of WhatsApp messages using one bridge request."""
+    """Wait for a batch of WhatsApp messages from a synchronous script."""
+    return asyncio.run(wait_for_messages_async(
+        chat_jids=chat_jids,
+        after=after,
+        after_message_id=after_message_id,
+        debounce_seconds=debounce_seconds,
+        timeout_seconds=timeout_seconds,
+        include_from_me=include_from_me,
+        limit=limit,
+        after_chat_jid=after_chat_jid,
+    ))
+
+
+async def wait_for_messages_async(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait for a batch of WhatsApp messages using one cancellable bridge request."""
     for name, value, minimum, maximum in (
         ("timeout_seconds", timeout_seconds, 1, 3600),
         ("debounce_seconds", debounce_seconds, 0, 300),
@@ -339,8 +369,23 @@ def wait_for_messages(
         "include_from_me": include_from_me,
         "limit": limit,
     }
+    if after_chat_jid is not None:
+        payload["after_chat_jid"] = after_chat_jid
     try:
-        result = _api_post("/events/wait", payload, timeout=timeout_seconds + 15)
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            response = await client.post(
+                f"{WHATSAPP_API_BASE_URL}/events/wait",
+                json=payload,
+                headers=_auth_headers(),
+                timeout=timeout_seconds + 15,
+            )
+    except httpx.TimeoutException:
+        raise BridgeError("Bridge request timed out") from None
+    except httpx.RequestError:
+        raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
+
+    try:
+        result = _bridge_json(response)
     except BridgeError as exc:
         if exc.status == 404:
             return "Update or recompile the WhatsApp bridge to support /api/events/wait (HTTP 404)."

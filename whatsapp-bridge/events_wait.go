@@ -24,6 +24,7 @@ const (
 	maxEventSubscribers = 64
 	eventBufferSize     = 64
 	maxEventChats       = 50
+	eventWriteTimeout   = 10 * time.Second
 )
 
 type liveMessageEvent struct {
@@ -36,6 +37,7 @@ type liveMessageEvent struct {
 	Timestamp  string `json:"timestamp"`
 	Content    string `json:"content"`
 	MediaType  string `json:"media_type"`
+	aliasJIDs  []string
 }
 
 type liveEventFilter struct {
@@ -73,12 +75,12 @@ func (b *liveEventBroker) subscribe(filter liveEventFilter) (<-chan liveMessageE
 	}
 }
 
-func (b *liveEventBroker) Publish(event liveMessageEvent, chatAliases ...string) {
+func (b *liveEventBroker) Publish(event liveMessageEvent) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for ch, filter := range b.subscribers {
 		if (event.IsFromMe && !filter.includeFromMe) ||
-			(!filter.matchesChat(event.ChatJID) && !slices.ContainsFunc(chatAliases, filter.matchesChat)) {
+			(!filter.matchesChat(event.ChatJID) && !slices.ContainsFunc(event.aliasJIDs, filter.matchesChat)) {
 			continue
 		}
 		select {
@@ -88,19 +90,27 @@ func (b *liveEventBroker) Publish(event liveMessageEvent, chatAliases ...string)
 	}
 }
 
-func publishLiveMessage(info types.MessageInfo, chatJID, chatName, sender, fullName, businessName, content, mediaType string) {
-	bridgeLiveEvents.Publish(liveMessageEvent{
-		ID: info.ID, ChatJID: chatJID, ChatName: chatName, Sender: sender,
-		SenderName: cmp.Or(fullName, info.PushName, businessName), IsFromMe: info.IsFromMe,
-		Timestamp: info.Timestamp.Format(time.RFC3339Nano), Content: content, MediaType: mediaType,
-	}, info.Chat.ToNonAD().String()) // Keep matching the original JID if normalization learns a new alias.
+func messageChatAliases(source types.MessageSource, chatJID string) []string {
+	aliases := []string{chatJID, source.Chat.ToNonAD().String()}
+	if source.Chat.Server == types.DefaultUserServer || source.Chat.Server == types.HiddenUserServer {
+		peers := []types.JID{source.Sender, source.SenderAlt}
+		if source.IsFromMe {
+			peers = []types.JID{source.RecipientAlt}
+		}
+		for _, peer := range peers {
+			if !peer.IsEmpty() {
+				aliases = append(aliases, peer.ToNonAD().String())
+			}
+		}
+	}
+	return aliases
 }
 
 // expandChatAliases uses the injected map when provided. Production reads the
 // session database through the bridge's separate read-only SQLite connection.
 func expandChatAliases(ctx context.Context, chatJIDs []string, client *whatsmeow.Client, mapping *sql.DB) []string {
 	resolved := make([]string, 0, len(chatJIDs))
-	if len(chatJIDs) == 0 {
+	if len(chatJIDs) == 0 || ctx.Err() != nil {
 		return resolved
 	}
 	if mapping == nil {
@@ -162,24 +172,18 @@ func eventChatAlias(ctx context.Context, jid types.JID, client *whatsmeow.Client
 			log.Print("events: could not read chat alias database")
 		}
 	}
-	if client == nil || ctx.Err() != nil {
+	if client == nil || client.Store == nil || client.Store.LIDs == nil || ctx.Err() != nil {
 		return ""
 	}
+	var alias types.JID
+	var err error
 	if jid.Server == types.HiddenUserServer {
-		if pn := resolveToPN(client, jid); pn.Server == types.DefaultUserServer {
-			return pn.String()
-		}
-		return ""
+		alias, err = client.Store.LIDs.GetPNForLID(ctx, jid)
+	} else {
+		alias, err = client.Store.LIDs.GetLIDForPN(ctx, jid)
 	}
-	if aliases := resolveContactJIDs(client, jid.User); len(aliases) > 1 {
-		return aliases[1]
-	}
-	// A suffix-only match also returns a different PN. It cannot establish
-	// that the LID belongs to this chat.
-	if ctx.Err() == nil {
-		if aliases := resolvePhoneToJIDs(jid.User); len(aliases) == 2 {
-			return aliases[1]
-		}
+	if err == nil && !alias.IsEmpty() {
+		return alias.ToNonAD().String()
 	}
 	return ""
 }
@@ -188,6 +192,7 @@ type eventWaitRequest struct {
 	ChatJIDs        []string `json:"chat_jids"`
 	After           string   `json:"after"`
 	AfterMessageID  string   `json:"after_message_id"`
+	AfterChatJID    string   `json:"after_chat_jid"`
 	DebounceSeconds int      `json:"debounce_seconds"`
 	TimeoutSeconds  int      `json:"timeout_seconds"`
 	IncludeFromMe   bool     `json:"include_from_me"`
@@ -216,6 +221,7 @@ func registerEventRoutes(mux *http.ServeMux, routes eventRoutes) {
 }
 
 func eventError(w http.ResponseWriter, status int, message string) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	writeJSON(w, SendMessageResponse{Success: false, Message: message})
@@ -258,29 +264,32 @@ func (e eventRoutes) wait(w http.ResponseWriter, r *http.Request) {
 		eventError(w, http.StatusBadRequest, "chat_jids must include a chat")
 		return
 	}
-	ch, unsubscribe := e.broker.subscribe(filter)
-	if ch == nil {
-		eventError(w, http.StatusTooManyRequests, "too many active event subscribers")
-		return
-	}
-	defer unsubscribe()
-
-	// A message committed during the query may appear in both sources. The
-	// subscription is already listening, so all we need to do is deduplicate.
 	messages := make([]liveMessageEvent, 0, req.Limit)
-	if req.After != "" && ctx.Err() == nil {
-		var err error
-		messages, err = catchUpEvents(ctx, e.messages, filter, after, req.AfterMessageID, req.Limit)
+	if ctx.Err() == nil {
+		ch, unsubscribe := e.broker.subscribe(filter)
+		if ch == nil {
+			eventError(w, http.StatusTooManyRequests, "too many active event subscribers")
+			return
+		}
+		defer unsubscribe()
+
+		// A message committed during catch-up may appear in both sources.
+		cursor, err := findEventCursor(ctx, e.messages, filter.chatJIDs, after, req)
+		if err == nil && cursor.active() {
+			messages, err = catchUpEvents(ctx, e.messages, filter, cursor, req.Limit)
+		}
 		if r.Context().Err() != nil {
 			return
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Print("events: could not read message catch-up")
+			unsubscribe()
 			eventError(w, http.StatusInternalServerError, "could not read message history")
 			return
 		}
+		messages = waitForLiveEvents(ctx, ch, messages, cursor, req)
+		unsubscribe()
 	}
-	messages = waitForLiveEvents(ctx, ch, messages, after, req)
 	if r.Context().Err() != nil {
 		return
 	}
@@ -288,37 +297,91 @@ func (e eventRoutes) wait(w http.ResponseWriter, r *http.Request) {
 	if len(messages) == 0 {
 		status = "timeout"
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 	writeJSON(w, eventWaitResponse{
 		Success: true, Status: status, TimedOut: status == "timeout",
 		ResolvedChatJIDs: filter.chatJIDs, Messages: messages,
 	})
 }
 
-func catchUpEvents(ctx context.Context, db *sql.DB, filter liveEventFilter, after time.Time, afterID string, limit int) ([]liveMessageEvent, error) {
-	query := `SELECT m.id, m.chat_jid, COALESCE(c.name, ''), COALESCE(m.sender, ''),
+const messageEventSelect = `SELECT m.id, m.chat_jid, COALESCE(c.name, ''), COALESCE(m.sender, ''),
 		COALESCE(NULLIF(s.full_name, ''), NULLIF(s.push_name, ''), s.business_name, ''),
 		COALESCE(m.is_from_me, 0), m.timestamp, COALESCE(m.content, ''), COALESCE(m.media_type, '')
 		FROM messages m JOIN chats c ON c.jid = m.chat_jid
 		LEFT JOIN senders s ON s.jid = CASE WHEN instr(m.sender, '@') = 0
-			THEN m.sender || '@s.whatsapp.net' ELSE m.sender END
-		WHERE `
-	args := []any{after.Format(time.RFC3339Nano)}
-	if afterID == "" {
-		query += "julianday(m.timestamp) > julianday(?)"
+			THEN m.sender || '@s.whatsapp.net' ELSE m.sender END`
+
+const messageEventOrder = `julianday(m.timestamp) ASC, m.chat_jid ASC, m.id ASC`
+
+func scanMessageEvent(row interface{ Scan(...any) error }, event *liveMessageEvent) error {
+	var timestamp time.Time
+	if err := row.Scan(&event.ID, &event.ChatJID, &event.ChatName, &event.Sender, &event.SenderName,
+		&event.IsFromMe, &timestamp, &event.Content, &event.MediaType); err != nil {
+		return err
+	}
+	event.Timestamp = timestamp.Format(time.RFC3339Nano)
+	return nil
+}
+
+func eventChatScope(query string, args []any, chatJIDs []string) (string, []any) {
+	if n := len(chatJIDs); n > 0 {
+		query += " AND m.chat_jid IN (?" + strings.Repeat(",?", n-1) + ")"
+		for _, jid := range chatJIDs {
+			args = append(args, jid)
+		}
+	}
+	return query, args
+}
+
+type eventCursor struct {
+	at          time.Time
+	hasAfter    bool
+	day         float64
+	chatJID, id string
+}
+
+func (c eventCursor) active() bool { return c.hasAfter || c.id != "" }
+
+func findEventCursor(ctx context.Context, db *sql.DB, chatJIDs []string, after time.Time, req eventWaitRequest) (eventCursor, error) {
+	fallback := eventCursor{at: after, hasAfter: req.After != ""}
+	if req.AfterMessageID == "" {
+		return fallback, nil
+	}
+	query, args := eventChatScope(`SELECT julianday(m.timestamp), m.timestamp, m.chat_jid, m.id
+		FROM messages m WHERE m.id = ? AND julianday(m.timestamp) IS NOT NULL`, []any{req.AfterMessageID}, chatJIDs)
+	if req.AfterChatJID != "" {
+		query += " AND m.chat_jid = ?"
+		args = append(args, req.AfterChatJID)
+	}
+	query += " ORDER BY "
+	if req.AfterChatJID == "" && fallback.hasAfter {
+		// Prefer the supplied timestamp when this ID occurs in more than one chat.
+		query += "(julianday(m.timestamp) = julianday(?)) DESC, "
+		args = append(args, after.Format(time.RFC3339Nano))
+	}
+	var cursor eventCursor
+	err := db.QueryRowContext(ctx, query+messageEventOrder+" LIMIT 1", args...).Scan(&cursor.day, &cursor.at, &cursor.chatJID, &cursor.id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fallback, nil
+	}
+	return cursor, err
+}
+
+func catchUpEvents(ctx context.Context, db *sql.DB, filter liveEventFilter, cursor eventCursor, limit int) ([]liveMessageEvent, error) {
+	query := messageEventSelect + " WHERE "
+	var args []any
+	if cursor.id != "" {
+		query += `(julianday(m.timestamp) > ? OR (julianday(m.timestamp) = ? AND (m.chat_jid > ? OR (m.chat_jid = ? AND m.id > ?))))`
+		args = []any{cursor.day, cursor.day, cursor.chatJID, cursor.chatJID, cursor.id}
 	} else {
-		query += "julianday(m.timestamp) >= julianday(?) AND m.id <> ?"
-		args = append(args, afterID)
+		query += "julianday(m.timestamp) > julianday(?)"
+		args = []any{cursor.at.Format(time.RFC3339Nano)}
 	}
 	if !filter.includeFromMe {
 		query += " AND m.is_from_me = 0"
 	}
-	if n := len(filter.chatJIDs); n > 0 {
-		query += " AND m.chat_jid IN (?" + strings.Repeat(",?", n-1) + ")"
-		for _, jid := range filter.chatJIDs {
-			args = append(args, jid)
-		}
-	}
-	query += " ORDER BY julianday(m.timestamp), m.rowid LIMIT ?"
+	query, args = eventChatScope(query, args, filter.chatJIDs)
+	query += " ORDER BY " + messageEventOrder + " LIMIT ?"
 	rows, err := db.QueryContext(ctx, query, append(args, limit)...)
 	messages := make([]liveMessageEvent, 0, limit)
 	if err != nil {
@@ -327,18 +390,30 @@ func catchUpEvents(ctx context.Context, db *sql.DB, filter liveEventFilter, afte
 	defer rows.Close()
 	for rows.Next() {
 		var event liveMessageEvent
-		var timestamp time.Time
-		if err := rows.Scan(&event.ID, &event.ChatJID, &event.ChatName, &event.Sender, &event.SenderName,
-			&event.IsFromMe, &timestamp, &event.Content, &event.MediaType); err != nil {
+		if err := scanMessageEvent(rows, &event); err != nil {
 			return messages, err
 		}
-		event.Timestamp = timestamp.Format(time.RFC3339Nano)
 		messages = append(messages, event)
 	}
 	return messages, rows.Err()
 }
 
-func waitForLiveEvents(ctx context.Context, ch <-chan liveMessageEvent, messages []liveMessageEvent, after time.Time, req eventWaitRequest) []liveMessageEvent {
+func (c eventCursor) precedes(event liveMessageEvent) bool {
+	if !c.active() {
+		return true
+	}
+	at, err := time.Parse(time.RFC3339Nano, event.Timestamp)
+	if err != nil {
+		return false
+	}
+	// SQLite compares timestamps at millisecond precision.
+	if order := at.Round(time.Millisecond).Compare(c.at.Round(time.Millisecond)); order != 0 {
+		return order > 0
+	}
+	return c.id != "" && (event.ChatJID > c.chatJID || (event.ChatJID == c.chatJID && event.ID > c.id))
+}
+
+func waitForLiveEvents(ctx context.Context, ch <-chan liveMessageEvent, messages []liveMessageEvent, cursor eventCursor, req eventWaitRequest) []liveMessageEvent {
 	if len(messages) == req.Limit || (len(messages) > 0 && req.DebounceSeconds == 0) {
 		return messages
 	}
@@ -366,14 +441,8 @@ func waitForLiveEvents(ctx context.Context, ch <-chan liveMessageEvent, messages
 			return messages
 		case event := <-ch:
 			key := [2]string{event.ChatJID, event.ID}
-			if seen[key] || (req.AfterMessageID != "" && event.ID == req.AfterMessageID) {
+			if seen[key] || !cursor.precedes(event) {
 				continue
-			}
-			if req.After != "" {
-				at, err := time.Parse(time.RFC3339Nano, event.Timestamp)
-				if err != nil || at.Before(after) || (req.AfterMessageID == "" && at.Equal(after)) {
-					continue
-				}
 			}
 			seen[key] = true
 			messages = append(messages, event)
@@ -465,7 +534,7 @@ func (e eventRoutes) stream(w http.ResponseWriter, r *http.Request) {
 
 func writeEventFrame(w http.ResponseWriter, controller *http.ResponseController, frame string) bool {
 	// Bound a blocked socket write without imposing a lifetime on the stream.
-	err := controller.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	err := controller.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return false
 	}

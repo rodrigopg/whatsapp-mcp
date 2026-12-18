@@ -238,6 +238,7 @@ curl --silent --show-error --fail-with-body --max-time 315 \
   "chat_jids": ["12025550100@s.whatsapp.net"],
   "after": "2026-12-18T17:00:00-03:00",
   "after_message_id": null,
+  "after_chat_jid": null,
   "debounce_seconds": 15,
   "timeout_seconds": 300,
   "include_from_me": false,
@@ -247,9 +248,10 @@ JSON
 ```
 
 Omit `chat_jids` or pass an empty list to watch all chats. Supply up to 50 JIDs to watch
-specific chats. Use an RFC3339 timestamp
-with a timezone for catch-up. Add `after_message_id` to skip that message while including
-other matches at the same timestamp. With neither cursor, the wait starts with live events.
+specific chats. Use `after_message_id` and `after_chat_jid` from the last returned message
+to resume in timestamp, chat JID and message ID order. If the cursor message is missing,
+`after` limits catch-up to messages strictly newer than that RFC3339 timestamp.
+With no cursor or timestamp, the wait starts with live events.
 Both a match and an empty timeout return HTTP 200. A match looks like this:
 
 ```json

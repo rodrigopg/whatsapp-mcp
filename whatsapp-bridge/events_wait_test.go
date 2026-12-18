@@ -15,6 +15,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -124,6 +125,47 @@ func TestEventWaitLiveAfterSuccessfulStore(t *testing.T) {
 	}
 }
 
+func TestEventLiveUsesCommittedMessage(t *testing.T) {
+	store := setupChatStore(t)
+	const chat = "123-456@g.us"
+	if err := store.StoreChat(chat, "Synthetic group", time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	client := &whatsmeow.Client{}
+	deliver := func(id, sender, content string) {
+		t.Helper()
+		msg := typeEvent(id, sender, 101, &waProto.Message{Conversation: proto.String(content)})
+		if !handleMessage(client, store, msg, waLog.Noop) {
+			t.Fatal("handleMessage did not acknowledge the event")
+		}
+	}
+	deliver("shared", "123", "original content")
+	if err := store.ApplyEdit("revoked", chat, revokedContent, false, "123"); err != nil {
+		t.Fatal(err)
+	}
+	ch, unsubscribe := bridgeLiveEvents.subscribe(liveEventFilter{chatJIDs: []string{chat}})
+	defer unsubscribe()
+	deliver("shared", "456", "discarded collision")
+	select {
+	case <-ch:
+		t.Fatal("ID collision published a live event")
+	default:
+	}
+	deliver("revoked", "123", "discarded by revoke")
+	select {
+	case event := <-ch:
+		if event.ID != "revoked" || event.Content != revokedContent {
+			t.Fatal("live event did not contain the persisted revocation")
+		}
+	default:
+		t.Fatal("revoked message did not publish a live event")
+	}
+	var original string
+	if err := store.db.QueryRow(`SELECT content FROM messages WHERE chat_jid = ? AND id = 'shared'`, chat).Scan(&original); err != nil || original != "original content" {
+		t.Fatalf("collision changed the SQLite row: %v", err)
+	}
+}
+
 func TestEventWaitDebounce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		broker := &liveEventBroker{}
@@ -224,6 +266,63 @@ func TestEventWaitCatchUpOffsetsAndCursor(t *testing.T) {
 	}
 }
 
+func TestEventWaitCursorPagesByTimestampChatAndID(t *testing.T) {
+	store := setupChatStore(t)
+	const firstChat, secondChat = "123@g.us", "456@g.us"
+	const sameSecond = "2026-12-18T20:00:00Z"
+	for _, chat := range []string{firstChat, secondChat} {
+		if err := store.StoreChat(chat, "Synthetic group", ts(sameSecond)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Insert in reverse order to ensure pagination does not depend on rowid.
+	for _, row := range []struct{ chat, id, at string }{
+		{secondChat, "C", "2026-12-18T20:00:01Z"},
+		{secondChat, "D", sameSecond},
+		{firstChat, "C", sameSecond},
+		{firstChat, "B", sameSecond},
+		{firstChat, "A", sameSecond},
+	} {
+		if err := store.StoreMessage(row.id, row.chat, "123", "synthetic", ts(row.at), false, "", "", "", nil, nil, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux := newEventTestMux(eventRoutes{broker: &liveEventBroker{}, messages: store.db})
+	req := eventWaitRequest{After: "2026-12-18T19:59:59Z", Limit: 1, TimeoutSeconds: 2}
+	page := func(expectedID, expectedChat string) liveMessageEvent {
+		t.Helper()
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := eventWaitResult(t, startEventWait(ctx, mux, string(body)))
+		assertEventIDs(t, result, expectedID)
+		if result.Messages[0].ChatJID != expectedChat {
+			t.Fatalf("page returned chat %s, want %s", result.Messages[0].ChatJID, expectedChat)
+		}
+		return result.Messages[0]
+	}
+	for _, want := range []struct{ id, chat string }{{"A", firstChat}, {"B", firstChat}, {"C", firstChat}, {"D", secondChat}, {"C", secondChat}} {
+		last := page(want.id, want.chat)
+		req.After, req.AfterMessageID, req.AfterChatJID = last.Timestamp, last.ID, last.ChatJID
+	}
+	fromFirstC := eventWaitResult(t, startEventWait(t.Context(), mux,
+		`{"after_message_id":"C","after_chat_jid":"123@g.us","limit":2,"timeout_seconds":2}`))
+	assertEventIDs(t, fromFirstC, "D", "C")
+	for _, body := range []string{
+		`{"chat_jids":["456@g.us"],"after":"2026-12-18T20:00:00Z","after_message_id":"C","timeout_seconds":1}`,
+		`{"after":"2026-12-18T20:00:01Z","after_message_id":"C","timeout_seconds":1}`,
+	} {
+		if result := eventWaitResult(t, startEventWait(t.Context(), mux, body)); !result.TimedOut {
+			t.Fatal("cursor lookup ignored the watch scope or the timestamp of the repeated ID")
+		}
+	}
+	req.After, req.AfterMessageID, req.AfterChatJID = sameSecond, "missing", ""
+	page("C", secondChat) // Unknown cursor falls back to a strict timestamp comparison.
+}
+
 func TestEventWaitSubscribesBeforeCatchUp(t *testing.T) {
 	store := setupChatStore(t)
 	store.db.SetMaxOpenConns(1)
@@ -302,7 +401,7 @@ func TestEventWaitBidirectionalAliases(t *testing.T) {
 			defer cancel()
 			done := startEventWait(ctx, mux, fmt.Sprintf(`{"chat_jids":["%s","%s"],"timeout_seconds":5}`, tc.watch, tc.watch))
 			waitForEventTestCondition(t, func() bool { return activeEventSubscribers(broker) == 1 })
-			broker.Publish(liveMessageEvent{ID: "alias", ChatJID: tc.arrival}, tc.original...)
+			broker.Publish(liveMessageEvent{ID: "alias", ChatJID: tc.arrival, aliasJIDs: tc.original})
 			result := eventWaitResult(t, done)
 			assertEventIDs(t, result, "alias")
 			if !reflect.DeepEqual(result.ResolvedChatJIDs, tc.resolved) {
@@ -312,9 +411,204 @@ func TestEventWaitBidirectionalAliases(t *testing.T) {
 	}
 }
 
+func TestEventWaitFirstDirectMessageMatchesSenderAlt(t *testing.T) {
+	store := setupChatStore(t)
+	const pn, lid = "222@s.whatsapp.net", "999@lid"
+	if err := store.StoreChat(pn, "Synthetic contact", time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	mapping, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mapping.Close()
+	if _, err := mapping.Exec(`CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE)`); err != nil {
+		t.Fatal(err)
+	}
+	mux := newEventTestMux(eventRoutes{broker: &bridgeLiveEvents, messages: store.db, mapping: mapping})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := startEventWait(ctx, mux, `{"chat_jids":["999@lid"],"timeout_seconds":5}`)
+	waitForEventTestCondition(t, func() bool { return activeEventSubscribers(&bridgeLiveEvents) == 1 })
+	msg := typeEvent("first-dm", "222", 101, &waProto.Message{Conversation: proto.String("synthetic first reply")})
+	msg.Info.MessageSource = types.MessageSource{
+		Chat: types.NewJID("222", types.DefaultUserServer), Sender: types.NewJID("222", types.DefaultUserServer),
+		SenderAlt: types.JID{User: "999", Device: 1, Server: types.HiddenUserServer},
+	}
+	if !handleMessage(&whatsmeow.Client{}, store, msg, waLog.Noop) {
+		t.Fatal("handleMessage did not store the direct message")
+	}
+	select {
+	case w := <-done:
+		var result struct {
+			ResolvedChatJIDs []string          `json:"resolved_chat_jids"`
+			Messages         []json.RawMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK || len(result.Messages) != 1 {
+			t.Fatalf("first DM wait returned HTTP %d with %d events: %v", w.Code, len(result.Messages), err)
+		}
+		var event liveMessageEvent
+		if err := json.Unmarshal(result.Messages[0], &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.ID != "first-dm" || event.ChatJID != pn || !reflect.DeepEqual(result.ResolvedChatJIDs, []string{lid}) {
+			t.Fatal("first DM was not delivered under its persisted chat")
+		}
+		if strings.Contains(string(result.Messages[0]), lid) {
+			t.Fatal("internal alias was serialized in the event")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first DM did not wake waiter registered with the LID")
+	}
+}
+
 type eventStreamRecorder struct {
 	*httptest.ResponseRecorder
 	frames chan string
+}
+
+func TestPersistOutboundPublishesWaitAndStream(t *testing.T) {
+	store := setupChatStore(t)
+	mux := newEventTestMux(eventRoutes{broker: &bridgeLiveEvents, messages: store.db})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	includingOwn := startEventWait(ctx, mux, `{"include_from_me":true,"timeout_seconds":5}`)
+	incomingOnly := startEventWait(ctx, mux, `{"include_from_me":false,"timeout_seconds":5}`)
+	startStream := func(flag string) *eventStreamRecorder {
+		t.Helper()
+		w := &eventStreamRecorder{httptest.NewRecorder(), make(chan string, 8)}
+		done := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events/stream?include_from_me="+flag, nil))
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		if frame := nextEventFrame(t, w); frame != ": connected\n\n" {
+			t.Fatalf("unexpected SSE preamble: %q", frame)
+		}
+		return w
+	}
+	allStream, incomingStream := startStream("true"), startStream("false")
+	waitForEventTestCondition(t, func() bool { return activeEventSubscribers(&bridgeLiveEvents) == 4 })
+
+	const chat = "123-456@g.us"
+	if err := store.StoreChat(chat, "Synthetic group", time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	body := &waProto.Message{Conversation: proto.String("synthetic outbound")}
+	persistOutbound(store, chat, "987", "own", body.GetConversation(), time.Unix(99, 0), body, nil)
+	result := eventWaitResult(t, includingOwn)
+	assertEventIDs(t, result, "own")
+	event := result.Messages[0]
+	if !event.IsFromMe || event.ChatJID != chat || event.Content != body.GetConversation() {
+		t.Fatal("outbound wait event does not match the stored send")
+	}
+	if frame := nextEventFrame(t, allStream); !strings.HasPrefix(frame, "id: own\nevent: message.sent\n") {
+		t.Fatal("outbound send did not produce a message.sent frame")
+	}
+	if !handleMessage(&whatsmeow.Client{}, store, typeEvent("reply", "123", 100, body), waLog.Noop) {
+		t.Fatal("handleMessage did not store the reply")
+	}
+	assertEventIDs(t, eventWaitResult(t, incomingOnly), "reply")
+	if frame := nextEventFrame(t, incomingStream); !strings.HasPrefix(frame, "id: reply\nevent: message.received\n") {
+		t.Fatal("SSE stream without include_from_me delivered an outbound message")
+	}
+}
+
+func nextEventFrame(t *testing.T, w *eventStreamRecorder) string {
+	t.Helper()
+	select {
+	case frame := <-w.frames:
+		return frame
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE frame did not arrive")
+		return ""
+	}
+}
+
+type blockedEventResponse struct {
+	*httptest.ResponseRecorder
+	writing  chan time.Time
+	release  <-chan struct{}
+	deadline time.Time
+}
+
+func (w *blockedEventResponse) SetWriteDeadline(at time.Time) error {
+	w.deadline = at
+	return nil
+}
+
+func (w *blockedEventResponse) Write(body []byte) (int, error) {
+	w.writing <- w.deadline
+	<-w.release
+	return w.ResponseRecorder.Write(body)
+}
+
+func TestEventWaitReleasesSubscriptionBeforeResponseWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broker := &liveEventBroker{}
+		mux := newEventTestMux(eventRoutes{broker: broker})
+		release := make(chan struct{})
+		defer close(release)
+		w := &blockedEventResponse{ResponseRecorder: httptest.NewRecorder(), writing: make(chan time.Time, 1), release: release}
+		go mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/events/wait", strings.NewReader(`{}`)))
+		synctest.Wait()
+		broker.Publish(liveMessageEvent{ID: "match"})
+		synctest.Wait()
+		select {
+		case deadline := <-w.writing:
+			if deadline != time.Now().Add(10*time.Second) {
+				t.Fatalf("response write deadline = %s", deadline)
+			}
+		default:
+			t.Fatal("handler did not start writing the response")
+		}
+		if activeEventSubscribers(broker) != 0 {
+			t.Fatal("blocked response write retained a subscriber slot")
+		}
+	})
+}
+
+func TestEventWaitCancellationInterruptsSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		aliases    bool
+	}{
+		{"aliases", `{"chat_jids":["999@lid"],"timeout_seconds":30}`, true},
+		{"catch-up", `{"after":"2026-12-18T20:00:00Z","timeout_seconds":30}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := setupChatStore(t)
+			store.db.SetMaxOpenConns(1)
+			conn, err := store.db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			broker := &liveEventBroker{}
+			routes := eventRoutes{broker: broker, messages: store.db}
+			if tc.aliases {
+				routes.mapping = store.db
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			initialWaits := store.db.Stats().WaitCount
+			done := startEventWait(ctx, newEventTestMux(routes), tc.body)
+			waitForEventTestCondition(t, func() bool { return store.db.Stats().WaitCount > initialWaits })
+			cancel()
+			select {
+			case w := <-done:
+				if w.Body.Len() != 0 || activeEventSubscribers(broker) != 0 {
+					t.Fatal("canceled request wrote a response or retained a subscriber slot")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("request did not cancel while the database connection was occupied")
+			}
+		})
+	}
 }
 
 func (w *eventStreamRecorder) Flush() {
@@ -420,7 +714,7 @@ func TestEventBrokerDropsOnlyForSlowSubscriber(t *testing.T) {
 	for i := 0; i < 65; i++ {
 		want := liveMessageEvent{ID: fmt.Sprint(i)}
 		broker.Publish(want)
-		if got := <-fast; got != want {
+		if got := <-fast; !reflect.DeepEqual(got, want) {
 			t.Fatalf("fast subscriber got %+v, want %+v", got, want)
 		}
 	}
