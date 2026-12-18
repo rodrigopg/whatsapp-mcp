@@ -40,8 +40,8 @@ Bridge Go (`whatsapp-bridge/main.go`) — conecta ao WhatsApp via whatsmeow, exp
 ## Eventos de mensagens em tempo real
 
 - `events_wait.go` publica o evento live em memória quando `StoreMessage` retorna sucesso em `handleMessage`. O history sync fica disponível pelo SQLite. Há até 64 assinaturas simultâneas, com buffer de 64 eventos por assinatura. Um buffer cheio descarta eventos só para aquela assinatura.
-- `POST /api/events/wait` aceita `chat_jids`, `after` e `after_message_id`. Inscreve antes de consultar o SQLite por `julianday`, remove duplicatas por `(chat_jid, id)` na resposta e devolve `matched` ou `timeout`. Com `after_message_id`, inclui outros IDs no instante de `after`. `debounce_seconds` conta a partir da última mensagem aceita, dentro de `timeout_seconds` e `limit`.
-- `GET /api/events/stream` transmite SSE `message.received` e, com `include_from_me=true` ou `1`, `message.sent`. Aceita `chat_jid` repetido ou separado por vírgula e envia keepalive a cada 25 s. Ambos os endpoints resolvem LID e PN nos dois sentidos, passam pelos guards da API e funcionam em modo somente leitura.
+- `POST /api/events/wait` aceita `chat_jids`, `after` e `after_message_id`. Inscreve antes de consultar o SQLite por `julianday`, remove duplicatas por `(chat_jid, id)` na resposta e devolve `matched` ou `timeout`. Com `after_message_id`, inclui outros IDs no instante de `after`. `debounce_seconds` conta a partir da última mensagem aceita, dentro de `timeout_seconds` e `limit`. `timeout_seconds` aceita 1–600 s e usa 60 s quando omitido ou zero. Para esperar mais, faça outra requisição com o último cursor.
+- `GET /api/events/stream` transmite SSE `message.received` e, com `include_from_me=true` ou `1`, `message.sent`. Aceita `chat_jid` repetido ou separado por vírgula e envia keepalive a cada 25 s. Após 1 h, libera a vaga e encerra o stream após enviar `event: reconnect` com `data: {"reason":"max_duration"}`. Ambos os endpoints resolvem LID e PN nos dois sentidos, passam pelos guards da API e funcionam em modo somente leitura.
 
 ## Captura de conteúdo
 

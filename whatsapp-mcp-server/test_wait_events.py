@@ -81,7 +81,7 @@ class WaitForMessages(unittest.TestCase):
             "after_message_id": "CURSOR",
             "after_chat_jid": self.chat_jid,
             "debounce_seconds": 0,
-            "timeout_seconds": 3600,
+            "timeout_seconds": 600,
             "include_from_me": True,
             "limit": 50,
         }
@@ -95,12 +95,12 @@ class WaitForMessages(unittest.TestCase):
             "http://bridge.test:8081/api/events/wait",
             json=payload,
             headers={"Authorization": "Bearer fixture-token"},
-            timeout=3615,
+            timeout=615,
         )
 
     def test_bounds_are_rejected_before_http(self):
         for field, value in (
-            ("timeout_seconds", 0), ("timeout_seconds", 9999),
+            ("timeout_seconds", 0), ("timeout_seconds", 601),
             ("debounce_seconds", -1), ("debounce_seconds", 500),
             ("limit", 0), ("limit", 100),
             ("chat_jids", [f"{i}@lid" for i in range(51)]),
@@ -190,7 +190,7 @@ class CancellableWaitForMessages(unittest.IsolatedAsyncioTestCase):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def test_25_waits_leave_a_worker_available_for_list_chats(self):
+    async def test_eight_waits_allow_list_chats_and_reject_a_ninth_wait(self):
         client_factory = httpx.AsyncClient
 
         async def wait_at_bridge(request):
@@ -208,12 +208,17 @@ class CancellableWaitForMessages(unittest.IsolatedAsyncioTestCase):
             self.assertIs(func, self.mod.list_chats)
             return func(*args, **kwargs)
 
-        self.enterContext(patch.object(whatsapp.httpx, "AsyncClient", side_effect=new_client))
+        open_client = self.enterContext(patch.object(whatsapp.httpx, "AsyncClient", side_effect=new_client))
         worker = self.enterContext(patch.object(self.mod.asyncio, "to_thread", side_effect=run_worker))
         self.enterContext(patch.object(self.mod, "whatsapp_list_chats", return_value=[]))
-        tasks = await self.start_waits(25)
+        tasks = await self.start_waits(8)
 
         await asyncio.wait_for(self.mod.mcp.call_tool("list_chats", {}), 2)
+        rejected = await asyncio.wait_for(
+            self.mod.mcp.call_tool("wait_for_messages", {"timeout_seconds": 30}), 2,
+        )
+        self.assertEqual(rejected[0].text, "Too many concurrent wait_for_messages calls (limit 8).")
+        self.assertEqual(open_client.call_count, 8)
 
         worker.assert_awaited_once()
         self.assertTrue(all(not task.done() for task in tasks))
@@ -221,6 +226,8 @@ class CancellableWaitForMessages(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(tasks[0], 2)
         await asyncio.wait_for(self.disconnected.get(), 2)
+        await self.start_waits(1)
+        self.assertEqual(open_client.call_count, 9)
 
     async def test_cancellation_closes_the_http_connection_before_timeout(self):
         try:

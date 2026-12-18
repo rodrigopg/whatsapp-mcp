@@ -3,6 +3,7 @@ import hmac
 import os
 import sys
 from functools import wraps
+from threading import BoundedSemaphore
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP, Image
 import media_links
@@ -78,6 +79,8 @@ else:
 # MCP_READONLY=true registers only the read tools; write tools are never exposed.
 _STATIC_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")  # read once, at import, like MCP_READONLY
 READONLY = os.environ.get("MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
+_WAIT_FOR_MESSAGES_LIMIT = 8
+_WAIT_FOR_MESSAGES_SLOTS = BoundedSemaphore(_WAIT_FOR_MESSAGES_LIMIT)
 
 
 def _threaded_tool(fn):
@@ -175,6 +178,7 @@ async def wait_for_messages(
     `send_message`, set `after` at least one second in the past to catch replies that
     arrive between sending and starting the wait. `debounce_seconds` batches replies sent
     in several short messages. Returns formatted messages or a timeout summary.
+    Each MCP process supports up to 8 simultaneous waits.
 
     Args:
         chat_jids: Up to 50 chat JIDs. Omit or pass an empty list to watch all chats.
@@ -182,20 +186,25 @@ async def wait_for_messages(
         after_message_id: Resume after the stored message in timestamp, chat JID and message ID order.
         after_chat_jid: Chat JID of the cursor message. Pass it when the same ID exists in multiple chats.
         debounce_seconds: Seconds of quiet before returning a batch (0–300, default 15).
-        timeout_seconds: Maximum wait in seconds (1–3600, default 300).
+        timeout_seconds: Maximum wait in seconds (1–600, default 300).
         include_from_me: Include your own messages (default False).
         limit: Maximum messages to return (1–50, default 20).
     """
-    return await whatsapp_wait_for_messages_async(
-        chat_jids=chat_jids,
-        after=after,
-        after_message_id=after_message_id,
-        debounce_seconds=debounce_seconds,
-        timeout_seconds=timeout_seconds,
-        include_from_me=include_from_me,
-        limit=limit,
-        after_chat_jid=after_chat_jid,
-    )
+    if not _WAIT_FOR_MESSAGES_SLOTS.acquire(blocking=False):
+        return f"Too many concurrent wait_for_messages calls (limit {_WAIT_FOR_MESSAGES_LIMIT})."
+    try:
+        return await whatsapp_wait_for_messages_async(
+            chat_jids=chat_jids,
+            after=after,
+            after_message_id=after_message_id,
+            debounce_seconds=debounce_seconds,
+            timeout_seconds=timeout_seconds,
+            include_from_me=include_from_me,
+            limit=limit,
+            after_chat_jid=after_chat_jid,
+        )
+    finally:
+        _WAIT_FOR_MESSAGES_SLOTS.release()
 
 @read_tool
 def list_chats(

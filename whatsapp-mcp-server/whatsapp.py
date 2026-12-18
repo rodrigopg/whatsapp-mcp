@@ -348,7 +348,7 @@ async def wait_for_messages_async(
 ) -> str:
     """Wait for a batch of WhatsApp messages using one cancellable bridge request."""
     for name, value, minimum, maximum in (
-        ("timeout_seconds", timeout_seconds, 1, 3600),
+        ("timeout_seconds", timeout_seconds, 1, 600),
         ("debounce_seconds", debounce_seconds, 0, 300),
         ("limit", limit, 1, 50),
     ):

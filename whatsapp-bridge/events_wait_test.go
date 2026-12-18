@@ -679,6 +679,45 @@ func TestEventStreamSSE(t *testing.T) {
 	})
 }
 
+func TestEventStreamReconnectsAtMaxDuration(t *testing.T) {
+	previousMaxDuration := eventStreamMaxDuration
+	eventStreamMaxDuration = 100 * time.Millisecond
+	t.Cleanup(func() { eventStreamMaxDuration = previousMaxDuration })
+
+	synctest.Test(t, func(t *testing.T) {
+		broker := &liveEventBroker{}
+		mux := newEventTestMux(eventRoutes{broker: broker})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w := &eventStreamRecorder{httptest.NewRecorder(), make(chan string, 8)}
+		done := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/events/stream", nil))
+			close(done)
+		}()
+		if frame := nextEventFrame(t, w); frame != ": connected\n\n" {
+			t.Fatalf("unexpected SSE preamble: %q", frame)
+		}
+		time.Sleep(eventStreamMaxDuration - time.Millisecond)
+		if got := activeEventSubscribers(broker); got != 1 {
+			t.Fatalf("active subscriptions before SSE expiry = %d, want 1", got)
+		}
+		time.Sleep(time.Millisecond)
+		if frame := nextEventFrame(t, w); frame != "event: reconnect\ndata: {\"reason\":\"max_duration\"}\n\n" {
+			t.Fatalf("unexpected SSE reconnect frame: %q", frame)
+		}
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("SSE handler did not return after the reconnect frame")
+		}
+		if got := activeEventSubscribers(broker); got != 0 {
+			t.Fatalf("active subscriptions after SSE expiry = %d", got)
+		}
+	})
+}
+
 func TestEventSubscriberLimitAndReadOnlyRoutes(t *testing.T) {
 	broker := &liveEventBroker{}
 	mux := newEventTestMux(eventRoutes{broker: broker})
@@ -726,7 +765,7 @@ func TestEventBrokerDropsOnlyForSlowSubscriber(t *testing.T) {
 func TestEventRequestValidation(t *testing.T) {
 	mux := newEventTestMux(eventRoutes{broker: &liveEventBroker{}})
 	for _, body := range []string{
-		`{"timeout_seconds":-1}`, `{"timeout_seconds":3601}`, `{"debounce_seconds":-1}`, `{"debounce_seconds":301}`,
+		`{"timeout_seconds":-1}`, `{"timeout_seconds":601}`, `{"debounce_seconds":-1}`, `{"debounce_seconds":301}`,
 		`{"limit":-1}`, `{"limit":51}`, `{"after":"invalid"}`, `{} {}`, `{"chat_jids":[" "]}`,
 		`{"chat_jids":[` + strings.Repeat(`"123@g.us",`, 50) + `"123@g.us"]}`,
 	} {

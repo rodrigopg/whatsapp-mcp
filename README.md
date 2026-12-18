@@ -277,12 +277,14 @@ Both a match and an empty timeout return HTTP 200. A match looks like this:
 ```
 
 An empty timeout returns `status: "timeout"`, `timed_out: true` and `messages: []`.
-Give the HTTP client time to receive that response. The example allows 315 seconds for
-a 300-second wait.
+Set `timeout_seconds` from 1 to 600 seconds. For longer waits, start another request
+with the last cursor. Give the HTTP client time to receive the response. The example
+allows 315 seconds for a 300-second wait.
 
 **`GET /api/events/stream`** delivers live Server-Sent Events (SSE) over one connection.
 Each `message.received` event has a message ID and a JSON `data` field. Add
-`include_from_me=true` to receive `message.sent` events too.
+`include_from_me=true` to receive `message.sent` events too. After one hour, the bridge
+sends `event: reconnect` with `data: {"reason":"max_duration"}` and closes the stream.
 
 ```bash
 curl -N -sS --fail-with-body -G \
@@ -292,8 +294,9 @@ curl -N -sS --fail-with-body -G \
 ```
 
 **MCP `wait_for_messages`** uses the same arguments. It waits up to 300 seconds by default
-(1–3600), batches for 15 seconds of quiet (0–300), excludes your own messages, and returns
+(1–600), batches for 15 seconds of quiet (0–300), excludes your own messages, and returns
 up to 20 messages (1–50). It returns formatted messages with their IDs or a timeout summary.
+Each MCP process allows eight concurrent waits and rejects additional calls immediately.
 
 Both routes pass through `apiGuard`, and the tool is available with `MCP_READONLY=true`.
 The bridge allows 64 active subscribers across waits and streams and returns HTTP 429

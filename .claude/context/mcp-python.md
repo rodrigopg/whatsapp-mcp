@@ -44,7 +44,7 @@ search_contacts, list_messages, wait_for_messages, list_chats, list_active_chats
 explícito (ex. `-03:00`), não `Z` — `_parse_ts()` em `whatsapp.py` trata os dois formatos, mas
 não depender de `Z` sendo enviado.
 
-- `wait_for_messages` fica disponível em `MCP_READONLY=true`. A bridge resolve os aliases dos chats, recupera mensagens desde `after` e agrupa respostas com debounce. O timeout HTTP é `timeout_seconds + 15`. O MCP passa cada evento por `format_message` com o nome do remetente recebido no próprio evento.
+- `wait_for_messages` fica disponível em `MCP_READONLY=true`. A bridge resolve os aliases dos chats, recupera mensagens desde `after` e agrupa respostas com debounce. `timeout_seconds` aceita 1–600 s (padrão 300 s), e o timeout HTTP é `timeout_seconds + 15`. Cada processo MCP aceita até 8 esperas simultâneas e recusa chamadas excedentes imediatamente, sem abrir conexão com a bridge. O MCP passa cada evento por `format_message` com o nome do remetente recebido no próprio evento.
 
 ## Config no cliente
 

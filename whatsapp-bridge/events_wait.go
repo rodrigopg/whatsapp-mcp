@@ -56,6 +56,7 @@ type liveEventBroker struct {
 }
 
 var bridgeLiveEvents liveEventBroker
+var eventStreamMaxDuration = time.Hour
 
 func (b *liveEventBroker) subscribe(filter liveEventFilter) (<-chan liveMessageEvent, func()) {
 	b.mu.Lock()
@@ -239,7 +240,7 @@ func (e eventRoutes) wait(w http.ResponseWriter, r *http.Request) {
 		eventError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if len(req.ChatJIDs) > maxEventChats || req.TimeoutSeconds < 0 || req.TimeoutSeconds > 3600 ||
+	if len(req.ChatJIDs) > maxEventChats || req.TimeoutSeconds < 0 || req.TimeoutSeconds > 600 ||
 		req.DebounceSeconds < 0 || req.DebounceSeconds > 300 || req.Limit < 0 || req.Limit > 50 {
 		eventError(w, http.StatusBadRequest, "event request limits exceeded")
 		return
@@ -498,6 +499,8 @@ func (e eventRoutes) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unsubscribe()
 
+	lifetime := time.NewTimer(eventStreamMaxDuration)
+	defer lifetime.Stop()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -512,6 +515,10 @@ func (e eventRoutes) stream(w http.ResponseWriter, r *http.Request) {
 		var frame string
 		select {
 		case <-ctx.Done():
+			return
+		case <-lifetime.C:
+			unsubscribe()
+			writeEventFrame(w, controller, "event: reconnect\ndata: {\"reason\":\"max_duration\"}\n\n")
 			return
 		case <-ticker.C:
 			frame = ": keepalive\n\n"
@@ -533,7 +540,7 @@ func (e eventRoutes) stream(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeEventFrame(w http.ResponseWriter, controller *http.ResponseController, frame string) bool {
-	// Bound a blocked socket write without imposing a lifetime on the stream.
+	// Bound each socket write independently of the stream lifetime.
 	err := controller.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return false
