@@ -25,8 +25,6 @@ import (
 	"unicode"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
-	"github.com/mdp/qrterminal"
-	goqr "github.com/skip2/go-qrcode"
 	"golang.org/x/text/unicode/norm"
 
 	"bytes"
@@ -43,12 +41,6 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
-
-// qrState holds the latest QR code PNG in memory; the /status panel embeds it in the page.
-var qrState struct {
-	sync.RWMutex
-	png []byte // nil = not waiting for QR (already authenticated or not yet started)
-}
 
 // Message represents a chat message for our client
 type Message struct {
@@ -3420,11 +3412,9 @@ func registerHomeRedirects(mux *http.ServeMux) {
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, supervisor *connectionSupervisor, port int) {
 	statusPanel := newPanel(os.Getenv("API_AUTH_TOKEN"), os.Getenv("MCP_PUBLIC_URL"), func() statusInfo {
-		qrState.RLock()
-		qr := qrState.png
-		qrState.RUnlock()
+		qr, gap := pairState.qr()
 		si := statusInfo{Connected: client != nil && client.IsConnected() && client.IsLoggedIn(),
-			QR: qr, Uptime: time.Since(startedAt).Round(time.Second).String()}
+			QR: qr, QRGap: gap, Uptime: time.Since(startedAt).Round(time.Second).String()}
 		if client != nil && client.Store.ID != nil {
 			si.Account = maskAccount(client.Store.ID.User)
 			si.Paired = true
@@ -3435,6 +3425,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, super
 		return si
 	}, supervisor)
 	statusPanel.db, statusPanel.set, statusPanel.oauthDB = messageStore.db, appSettings, os.Getenv("MCP_OAUTH_DB")
+	statusPanel.pairer, statusPanel.pair = whatsmeowSession{client}, pairState
 	statusPanel.register(http.DefaultServeMux)
 
 	http.HandleFunc("/healthz", handleHealthz(func() bool {
@@ -4271,9 +4262,6 @@ func main() {
 		return true
 	}))
 
-	// Create channel to track connection success
-	connected := make(chan bool, 1)
-
 	// Start REST API server early so /status shows the QR during the pairing flow.
 	bridgePort := 8080
 	if portStr := os.Getenv("WHATSAPP_BRIDGE_PORT"); portStr != "" {
@@ -4286,13 +4274,6 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			os.Exit(1)
-		}
-
 		host := os.Getenv("BIND_ADDR")
 		switch host {
 		case "", "127.0.0.1":
@@ -4302,38 +4283,10 @@ func main() {
 		}
 		fmt.Printf("\nAbra http://%s:%d/status para conectar\n", host, bridgePort)
 
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-
-				// Kept in memory only; the /status panel embeds it.
-				if pngBytes, err := goqr.Encode(evt.Code, goqr.Medium, 512); err == nil {
-					qrState.Lock()
-					qrState.png = pngBytes
-					qrState.Unlock()
-				}
-			} else if evt.Event == "success" {
-				pairedAtUnix.Store(time.Now().Unix())
-				clearLoggedOut()
-				qrState.Lock()
-				qrState.png = nil
-				qrState.Unlock()
-				connected <- true
-				break
-			}
-		}
-
-		// Wait for connection
-		select {
-		case <-connected:
+		if pairLoop(client, supervisor, pairState, logger) {
+			pairedAtUnix.Store(time.Now().Unix())
+			clearLoggedOut()
 			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(3 * time.Minute):
-			if supervisor.restartForNewQR(time.Sleep) {
-				logger.Errorf("Timeout waiting for QR code scan")
-				os.Exit(1)
-			}
 		}
 	} else {
 		// Already logged in, just connect
@@ -4342,7 +4295,6 @@ func main() {
 			logger.Errorf("Failed to connect: %v", err)
 			os.Exit(1)
 		}
-		connected <- true
 	}
 
 	// Wait a moment for connection to stabilize

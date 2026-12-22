@@ -18,7 +18,7 @@ func TestStatusPage(t *testing.T) {
 	if b := get(statusInfo{Connected: true, Account: maskAccount("5511900001234"), Messages: 3}); !strings.Contains(b, "Tudo certo") || !strings.Contains(b, "•••1234") || strings.Contains(b, "55119") || strings.Contains(b, "data:image/png") {
 		t.Errorf("connected page wrong: %s", b)
 	}
-	if b := get(statusInfo{QR: []byte("png")}); !strings.Contains(b, "Escaneie para conectar") || !strings.Contains(b, `src="data:image/png;base64,cG5n"`) {
+	if b := get(statusInfo{QR: []byte("png")}); !strings.Contains(b, "Conecte seu WhatsApp") || !strings.Contains(b, `src="data:image/png;base64,cG5n"`) {
 		t.Errorf("qr page wrong: %s", b)
 	}
 	if b := get(statusInfo{}); !strings.Contains(b, "Preparando o código QR") {
