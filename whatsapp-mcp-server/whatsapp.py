@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import unicodedata
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict, Any
 import os
+import httpx
 import requests
 import json
 import tempfile
@@ -74,6 +76,10 @@ def _api_post(path: str, payload: dict, timeout: int = REQUEST_TIMEOUT) -> dict:
     except requests.RequestException:
         raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
 
+    return _bridge_json(response)
+
+
+def _bridge_json(response: requests.Response | httpx.Response) -> dict:
     if response.status_code == 401:
         raise BridgeError("Bridge authentication failed (HTTP 401); check WHATSAPP_API_AUTH_TOKEN")
     if response.status_code != 200:
@@ -194,8 +200,8 @@ def _one_line(text) -> str:
     return " ".join(str(text).split())
 
 
-def format_message(message: Message, show_chat_info: bool = True) -> None:
-    """Print a single message with consistent formatting.
+def format_message(message: Message, show_chat_info: bool = True, *, sender_name: Optional[str] = None) -> str:
+    """Format a single message, using the bridge's sender name when supplied.
 
     Text, names and reactions are written by other people. Only the first line of an entry starts with
     "[<time>]": names are kept on one line, every further line of the text starts with "  | ", and "Me"
@@ -211,13 +217,14 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
 
     content_prefix = ""
     if message.id:
-        ids = f"Message ID: {message.id} - Chat JID: {message.chat_jid}"
-        content_prefix = f"[{message.media_type} - {ids}] " if message.media_type else f"[{ids}] "
+        ids = f"Message ID: {_one_line(message.id)} - Chat JID: {_one_line(message.chat_jid)}"
+        content_prefix = f"[{_one_line(message.media_type)} - {ids}] " if message.media_type else f"[{ids}] "
 
     try:
-        sender_name = "Me"
-        if not message.is_from_me:
-            sender_name = _one_line(get_sender_name(message.sender))
+        if message.is_from_me is True:
+            sender_name = "Me"
+        else:
+            sender_name = _one_line(sender_name if sender_name is not None else get_sender_name(message.sender))
             if sender_name.casefold() == "me":
                 sender_name = f'"{sender_name}" ({_one_line(message.sender)})'
         content = "\n  | ".join((message.content or "").splitlines())
@@ -308,6 +315,104 @@ def list_messages(
         return output
 
     return format_messages_list(messages, show_chat_info=True)
+
+
+def wait_for_messages(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait for a batch of WhatsApp messages from a synchronous script."""
+    return asyncio.run(wait_for_messages_async(
+        chat_jids=chat_jids,
+        after=after,
+        after_message_id=after_message_id,
+        debounce_seconds=debounce_seconds,
+        timeout_seconds=timeout_seconds,
+        include_from_me=include_from_me,
+        limit=limit,
+        after_chat_jid=after_chat_jid,
+    ))
+
+
+async def wait_for_messages_async(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait for a batch of WhatsApp messages using one cancellable bridge request."""
+    for name, value, minimum, maximum in (
+        ("timeout_seconds", timeout_seconds, 1, 600),
+        ("debounce_seconds", debounce_seconds, 0, 300),
+        ("limit", limit, 1, 50),
+    ):
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    if chat_jids:
+        if len(chat_jids) > 50:
+            raise ValueError("chat_jids must contain at most 50 entries")
+        if any(not jid.strip() for jid in chat_jids):
+            raise ValueError("chat_jids must not contain blank entries")
+
+    payload = {
+        "chat_jids": chat_jids,
+        "after": after,
+        "after_message_id": after_message_id,
+        "debounce_seconds": debounce_seconds,
+        "timeout_seconds": timeout_seconds,
+        "include_from_me": include_from_me,
+        "limit": limit,
+    }
+    if after_chat_jid is not None:
+        payload["after_chat_jid"] = after_chat_jid
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            response = await client.post(
+                f"{WHATSAPP_API_BASE_URL}/events/wait",
+                json=payload,
+                headers=_auth_headers(),
+                timeout=timeout_seconds + 15,
+            )
+    except httpx.TimeoutException:
+        raise BridgeError("Bridge request timed out") from None
+    except httpx.RequestError:
+        raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
+
+    try:
+        result = _bridge_json(response)
+    except BridgeError as exc:
+        if exc.status == 404:
+            return "Update or recompile the WhatsApp bridge to support /api/events/wait (HTTP 404)."
+        if exc.status == 429:
+            return "The WhatsApp bridge reached its active watcher limit (HTTP 429). Try again after a watcher finishes."
+        raise
+
+    if result.get("success") is not True:
+        raise BridgeError("Bridge could not wait for messages")
+    messages = result.get("messages")
+    if result.get("timed_out") is True or messages == []:
+        watched = result.get("resolved_chat_jids") or chat_jids or []
+        chats = ", ".join(_one_line(jid) for jid in watched) or "all chats"
+        return f"No new messages received before timeout ({timeout_seconds}s). Watched chats: {chats}"
+    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+        raise BridgeError("Bridge returned an invalid messages response")
+    return "".join(
+        format_message(
+            _message_from_dict(message),
+            sender_name=message.get("sender_name") or message.get("sender") or "Unknown sender",
+        )
+        for message in messages
+    )
 
 
 def get_message_context(
@@ -518,6 +623,23 @@ def _send_own_file(recipient: str, path: str) -> Tuple[bool, str]:
     except OSError:
         return False, "The converted audio could not be read"
     return _send_media(recipient, os.path.basename(path), data, path)
+
+
+def send_uploaded_file(recipient: str, path: str, filename: str) -> Tuple[bool, str]:
+    """Send a file the user uploaded through a web upload link (media_links), then delete it."""
+    if not recipient:
+        return False, "Recipient must be provided"
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        return _send_media(recipient, filename, data, path)
+    except OSError:
+        return False, "The uploaded file could not be read"
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:

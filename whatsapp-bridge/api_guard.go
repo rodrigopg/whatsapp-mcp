@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+// maxAPIBody caps /api/ request bodies. They are JSON with text, JIDs and file paths, so 1 MiB is
+// far above any real request (the one exception, /api/send/file, carries the file and is capped at
+// maxMediaBytes); without a cap one request could make the bridge
+// buffer an arbitrarily large body while decoding it.
+const maxAPIBody = 1 << 20
+
 // apiHosts lists the host names an /api/ request may carry in its Host header when no token is
 // set: loopback (the only bind address allowed without a token), plus API_ALLOWED_HOSTS (comma
 // separated names, no port) for a bridge reached through another name, e.g. a local reverse proxy.
@@ -43,13 +49,22 @@ func hostName(hostport string) string {
 //     other than none/same-origin) is refused: the local API is for programs, and no legitimate
 //     client of it is a web page.
 //
-// /qr, /status and /healthz are not handled here (the panel has its own checks in panel.go).
+// /, /qr, /status and /healthz are not handled here (the panel has its own checks in panel.go).
 func apiGuard(token string, hosts map[string]bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}
+		limit := int64(maxAPIBody)
+		if r.URL.Path == "/api/send/file" {
+			limit = maxMediaBytes // the file itself is the body; the handler caps it again
+		}
+		if r.ContentLength > limit {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if token != "" {
 			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)

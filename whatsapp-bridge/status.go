@@ -2,6 +2,8 @@ package main
 
 import (
 	"database/sql"
+	"encoding/base64"
+	"html/template"
 	"time"
 )
 
@@ -10,7 +12,7 @@ var (
 	startedAt = time.Now()
 )
 
-// maskAccount keeps the last 4 digits: /status is open without the token, like /qr.
+// maskAccount keeps the last 4 digits: /status is open without the token.
 func maskAccount(user string) string {
 	if len(user) <= 4 {
 		return user
@@ -22,7 +24,7 @@ func maskAccount(user string) string {
 type statusInfo struct {
 	Connected bool
 	Account   string // last digits of the paired account (maskAccount), empty when not paired
-	HasQR     bool   // waiting for a scan
+	QR        []byte // PNG of the pairing QR while waiting for a scan, nil otherwise
 	Uptime    string
 	Messages  int
 	LastMsg   string // newest stored message, BRT; a stale value with Connected=true means the DB stopped recording
@@ -33,6 +35,14 @@ type statusInfo struct {
 	Held        time.Duration // WhatsApp asked to wait this long (ban, second client)
 	Stopped     bool          // needs a person (outdated client, logout)
 	LoggedOutAt time.Time     // WhatsApp removed this device at this time; zero otherwise
+}
+
+func (s statusInfo) HasQR() bool { return s.QR != nil }
+
+// QRSrc is the QR as a data: URL, so the panel needs no separate image route.
+func (s statusInfo) QRSrc() template.URL {
+	// #nosec G203 -- base64 of PNG bytes the bridge generated itself, no outside input
+	return template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(s.QR))
 }
 
 // lastMessage returns the newest stored message time in BRT ("" when the table is empty or unparsable).
