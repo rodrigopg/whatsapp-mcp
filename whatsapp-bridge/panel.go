@@ -178,6 +178,8 @@ type panel struct {
 	set       *settingsStore // nil in tests that do not touch settings: defaults, nothing saved
 	info      func() statusInfo
 	sup       reconnecter
+	pairer    phonePairer // nil hides the phone code
+	pair      *pairing
 	client    *http.Client
 	db        *sql.DB // messages.db, for /status/insights
 	now       func() time.Time
@@ -225,7 +227,7 @@ func clientKey(r *http.Request) string {
 
 func newPanel(token, publicURL string, info func() statusInfo, sup reconnecter) *panel {
 	return &panel{token: token, publicURL: strings.TrimRight(publicURL, "/"), info: info, sup: sup,
-		client: &http.Client{}, now: time.Now}
+		pair: newPairing(), client: &http.Client{}, now: time.Now}
 }
 
 func (p *panel) register(mux *http.ServeMux) {
@@ -233,6 +235,7 @@ func (p *panel) register(mux *http.ServeMux) {
 	mux.HandleFunc("/status/insights", p.insightsPage)
 	p.registerSettings(mux)
 	mux.HandleFunc("/status/login", p.login)
+	mux.HandleFunc("/status/code", p.pairCode)
 	mux.HandleFunc("/status/logout", p.action(func(w http.ResponseWriter, r *http.Request) string {
 		// #nosec G124 -- clears the cookie
 		http.SetCookie(w, &http.Cookie{Name: panelCookie, Path: "/status", MaxAge: -1})
@@ -424,6 +427,8 @@ type panelView struct {
 	FlashBad     bool
 	Diag         *diagResult
 	LastAPI      string
+	CodeOpen     bool // the phone code form shows: not paired, nothing holding pairing back
+	Code         codeView
 }
 
 func (v panelView) Refresh() bool {
@@ -456,6 +461,18 @@ func flashText(code string) (text string, bad bool) {
 		return "O WhatsApp pediu para esperar; reconectar agora não é possível.", true
 	case code == "fail":
 		return "Não deu para reconectar agora. A bridge continua tentando sozinha.", true
+	case code == "pcnum":
+		return "Confira o número: DDD e telefone, por exemplo 62 99999-9999.", true
+	case code == "pcfail":
+		return "O WhatsApp não gerou o código para esse número. Confira o número e tente de novo.", true
+	case code == "pcwait":
+		return "Muitos códigos pedidos em pouco tempo. Espere alguns minutos ou use o código QR.", true
+	case code == "pcbusy":
+		return "Já estou gerando um código. Espere alguns segundos.", true
+	case code == "pcnoqr":
+		return "A conexão com o WhatsApp ainda está começando. Tente de novo em alguns segundos.", true
+	case code == "pcpaired":
+		return "Este WhatsApp já está conectado.", false
 	case strings.HasPrefix(code, "wait"):
 		var s int
 		if _, err := fmt.Sscanf(code, "wait%d", &s); err == nil && s > 0 && s <= 120 {
@@ -481,6 +498,13 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 	if !si.LoggedOutAt.IsZero() {
 		v.LoggedOut = si.LoggedOutAt.In(brt).Format("02/01 às 15:04")
 	}
+	if v.CodeOpen = p.pairer != nil && !si.Paired && !si.Stopped && si.Held == 0; v.CodeOpen {
+		tok := ""
+		if c, err := r.Cookie(codeCookie); err == nil {
+			tok = c.Value
+		}
+		v.Code = p.pair.view(tok, now)
+	}
 	if v.Authed { // nothing below may reach an open page
 		if p.publicURL != "" {
 			v.ConnectorURL = p.publicURL + "/mcp"
@@ -501,7 +525,7 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 
 var panelTmpl = template.Must(template.New("panel").Parse(`<!DOCTYPE html><html lang="pt-BR"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-{{if .Refresh}}<meta http-equiv="refresh" content="10">{{end}}<title>Seu WhatsApp</title>
+{{if .Refresh}}<noscript><meta http-equiv="refresh" content="10"></noscript>{{end}}<title>Seu WhatsApp</title>
 <style>{{template "css"}}</style></head><body><div class="p">
 <header><b>Seu WhatsApp</b>{{if .Account}}<span class="acct">{{.Account}}</span>{{end}}</header>
 {{template "nav" "home"}}
@@ -510,14 +534,28 @@ var panelTmpl = template.Must(template.New("panel").Parse(`<!DOCTYPE html><html 
 {{if eq .State "ok"}}<section class="card banner t-ok"><span class="pill">Conectado</span><p class="big">Tudo certo</p><p class="sub">Seu WhatsApp está ligado e guardando mensagens.</p>
 {{else if eq .State "stall"}}<section class="card banner t-warn"><span class="pill">Atenção</span><p class="big">Conectado, mas nenhuma mensagem nova há {{.StallHours}} h</p><p class="sub">Pode ser normal se ninguém te escreveu. Se você sabe que chegou mensagem, reconecte.</p>
 {{else if eq .State "pairing"}}<section class="card banner t-info"><span class="pill">Quase lá</span><p class="big">Conectado! Baixando seu histórico</p><p class="sub">Pode levar alguns minutos. {{.Messages}} mensagens guardadas até agora.</p>
-{{else if eq .State "qr"}}<section class="card banner t-info"><span class="pill">Aguardando</span><p class="big">Escaneie para conectar</p><p class="sub">Abra o WhatsApp no celular e aponte a câmera para o código.</p>
-{{else if eq .State "loggedout"}}<section class="card banner t-bad"><span class="pill">Desconectado</span><p class="big">O WhatsApp desligou este aparelho em {{.LoggedOut}}</p><p class="sub">Acontece quando você remove o aparelho no celular ou fica muito tempo sem abrir o WhatsApp. Escaneie de novo para voltar.</p>
+{{else if eq .State "qr"}}<section class="card banner t-info"><span class="pill">Aguardando</span><p class="big">Conecte seu WhatsApp</p><p class="sub">No computador, escaneie o código QR com o celular. Se esta página está aberta no próprio celular, conecte pelo número.</p>
+{{else if eq .State "loggedout"}}<section class="card banner t-bad"><span class="pill">Desconectado</span><p class="big">O WhatsApp desligou este aparelho em {{.LoggedOut}}</p><p class="sub">Acontece quando você remove o aparelho no celular ou fica muito tempo sem abrir o WhatsApp. Conecte de novo para voltar.</p>
 {{else if eq .State "held"}}<section class="card banner t-bad"><span class="pill">Pausado</span><p class="big">O WhatsApp pausou este aparelho por segurança</p><p class="sub">Insistir pode piorar. A bridge tenta sozinha em {{.HoldMinutes}} min. Suas mensagens antigas continuam disponíveis.</p>
 {{else if eq .State "stopped"}}<section class="card banner t-bad"><span class="pill">Parado</span><p class="big">O WhatsApp recusou esta versão da bridge</p><p class="sub">É preciso atualizar a bridge. Suas mensagens antigas continuam disponíveis.</p>
 {{else if eq .State "offline"}}<section class="card banner t-bad"><span class="pill">Sem conexão</span><p class="big">Sem conexão com o WhatsApp</p><p class="sub">A bridge está tentando de novo sozinha.</p>
+{{else if .QRGap}}<section class="card banner t-info"><span class="pill">Aguardando</span><p class="big">O código QR venceu</p><p class="sub">Peça um novo quando for conectar.</p>
 {{else}}<section class="card banner t-info"><span class="pill">Aguardando</span><p class="big">Preparando o código QR</p><p class="sub">Esta página se atualiza sozinha.</p>{{end}}
+{{if or .HasQR .CodeOpen}}<div class="connect">
 {{if .HasQR}}<div class="qr"><img src="{{.QRSrc}}" width="220" height="220" alt="Código QR para conectar o WhatsApp">
-<ol><li>No celular, abra o WhatsApp</li><li>Toque em <b>Aparelhos conectados</b></li><li>Toque em <b>Conectar um aparelho</b> e aponte para o código</li></ol></div>{{end}}
+<ol><li>No celular, abra o WhatsApp</li><li>Toque em <b>Aparelhos conectados</b></li><li>Toque em <b>Conectar um aparelho</b> e aponte para o código</li></ol></div>
+{{else if and .QRGap .CodeOpen}}<form class="qr" method="post" action="/status/code"><button name="qr" value="1">Mostrar novo código QR</button></form>{{end}}
+{{if .CodeOpen}}<div class="pc"><h2>Conectar pelo número</h2>{{with .Code}}
+{{if .Code}}<p class="sub">Código para o número terminado em {{.Last4}}:</p>
+<p class="pcode" id="pcode">{{.Code}}</p><button type="button" data-copy="pcode">Copiar código</button>
+<ol><li>No WhatsApp, toque em <b>Aparelhos conectados</b></li><li>Toque em <b>Conectar um aparelho</b></li><li>Embaixo, toque em <b>Conectar com número de telefone</b></li><li>Digite o código</li></ol>
+<p class="hint" id="pcleft">Vale por mais <b id="left" data-s="{{.Left}}">{{.Left}} s</b>.</p>
+<form class="row" method="post" action="/status/code"><button name="again" value="same">Gerar outro código</button>{{if .Alt}}<button name="again" value="alt">Não aceitou? Tentar {{.Alt}}</button>{{end}}</form>
+<details><summary>Usar outro número</summary>{{template "phoneform"}}</details>
+{{else}}{{if .Failed}}{{if .Alt}}<form class="row" method="post" action="/status/code"><button name="again" value="alt">Tentar o mesmo número {{.Alt}}</button></form>{{end}}
+{{else if .Dead}}<p class="flash bad" role="status">O código que você pediu não vale mais. Gere outro.</p>{{if .Last4}}<form class="row" method="post" action="/status/code"><button class="primary" name="again" value="same">Gerar outro código para o número terminado em {{.Last4}}</button></form>{{end}}{{end}}
+<p class="sub">Use se esta página está aberta no próprio celular do WhatsApp.</p>{{template "phoneform"}}{{end}}{{end}}</div>{{end}}
+</div>{{end}}
 {{if .Refresh}}<p class="fine">Esta página se atualiza sozinha a cada 10 s.</p>{{end}}
 {{if .CanReconnect}}{{if .Authed}}<form class="row" method="post" action="/status/reconnect"><button{{if eq .State "stall"}} class="hl"{{end}}>Reconectar</button><span class="hint">Não apaga nada e não pede QR de novo.</span></form>
 {{else if .HasToken}}<p class="hint">Precisa reconectar? Entre com a chave do painel.</p>{{end}}{{end}}
@@ -536,7 +574,7 @@ var panelTmpl = template.Must(template.New("panel").Parse(`<!DOCTYPE html><html 
 {{else}}<p class="sub">Esta bridge não tem chave configurada, então o painel só abre no próprio computador, pelo endereço localhost.</p>{{end}}</section>
 {{else}}<section class="card"><h2>Ligar ao Claude ou ChatGPT</h2>
 {{if .ConnectorURL}}<p class="sub">O mesmo link serve para os dois.</p>
-<div class="field"><input id="mcpurl" readonly value="{{.ConnectorURL}}" aria-label="Link do conector" onfocus="this.select()"><button class="primary" type="button" id="copy">Copiar</button></div>
+<div class="field"><input id="mcpurl" readonly value="{{.ConnectorURL}}" aria-label="Link do conector" onfocus="this.select()"><button class="primary" type="button" data-copy="mcpurl">Copiar</button></div>
 <details open><summary>Onde colar no Claude</summary><ol><li>Abra <b>Personalizar → Conectores</b></li><li>Toque em <b>Adicionar conector personalizado</b></li><li>Cole o link e confirme</li><li>Na janela que abrir, digite a <b>senha do conector</b></li></ol></details>
 <details><summary>Onde colar no ChatGPT</summary><ol><li>Abra <b>Configurações → Apps e conectores → Configurações avançadas</b> e ligue o <b>modo desenvolvedor</b> (depende do seu plano)</li><li>Toque em <b>Criar</b></li><li>Cole o link e escolha <b>OAuth</b></li><li>Na janela que abrir, digite a <b>senha do conector</b></li></ol></details>
 <p class="fine">Os nomes dos menus podem mudar. A senha do conector é a que você escolheu na instalação; este painel não mostra nem guarda essa senha.</p>
@@ -551,9 +589,15 @@ var panelTmpl = template.Must(template.New("panel").Parse(`<!DOCTYPE html><html 
 </div>
 <footer><span>Horários em BRT</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">Sair do painel</button></form>{{end}}</footer>
 </div>
-<script>var c=document.getElementById("copy");if(c)c.onclick=function(){var i=document.getElementById("mcpurl"),ok=function(){c.textContent="Copiado"};
-(navigator.clipboard?navigator.clipboard.writeText(i.value):Promise.reject()).then(ok,function(){i.focus();i.select();try{document.execCommand("copy");ok()}catch(e){}})};</script>
+<script>[].forEach.call(document.querySelectorAll("[data-copy]"),function(c){c.onclick=function(){var i=document.getElementById(c.dataset.copy),v=i.value||i.textContent.replace("-",""),ok=function(){c.textContent="Copiado"};
+(navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(ok,function(){if(i.select){i.focus();i.select()}try{document.execCommand("copy");ok()}catch(e){}})}});
+var L=document.getElementById("left");if(L){var s=+L.dataset.s,f=function(){if(s<=0){document.getElementById("pcode").className="pcode dead";document.getElementById("pcleft").textContent="Este código venceu. Gere outro.";return}
+L.textContent=Math.floor(s/60)+":"+("0"+s%60).slice(-2);s--;setTimeout(f,1000)};f()}
+{{if .Refresh}}var sent=0;document.addEventListener("submit",function(){sent=1});
+var busy=function(){var a=document.activeElement;return sent||a&&a.tagName=="INPUT"||[].some.call(document.querySelectorAll("input[name=phone]"),function(i){return i.value})};
+setInterval(function(){if(!busy())location.reload()},10000);document.addEventListener("visibilitychange",function(){if(!document.hidden&&!busy())location.reload()});{{end}}</script>
 </body></html>
+{{define "phoneform"}}<form class="field" method="post" action="/status/code"><input name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="62 99999-9999" aria-label="Seu número de WhatsApp com DDD" required><button class="primary">Gerar código</button></form>{{end}}
 {{define "nav"}}<nav aria-label="Páginas"><a href="/status"{{if eq . "home"}} aria-current="page"{{end}}>Início</a><a href="/status/insights"{{if eq . "insights"}} aria-current="page"{{end}}>Insights</a><a href="/status/settings"{{if eq . "settings"}} aria-current="page"{{end}}>Configurações</a></nav>{{end}}
 {{define "css"}}:root{--bg:#f6f7f6;--card:#fff;--fg:#1a2421;--muted:#5f6d69;--line:#e0e6e3;--brand:#0d6b5f;--brand-ink:#fff;
 --ok:#17803d;--ok-bg:#e6f4ea;--warn:#9a5b00;--warn-bg:#fdf2dc;--bad:#b42318;--bad-bg:#fdecea;--info:#245ea8;--info-bg:#e7effa}
@@ -579,6 +623,8 @@ button.link{border:0;background:none;padding:0;color:var(--brand);text-decoratio
 button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.field{display:flex;gap:8px;min-width:0}
 input{flex:1;min-width:0;font:.85rem ui-monospace,monospace;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+.connect{display:grid;gap:18px}.pc{display:grid;gap:10px;order:-1}@media (min-width:860px){.pc{order:1}}
+.pc input{font-size:16px}.pcode{font:700 2.2rem/1.2 ui-monospace,monospace;letter-spacing:.08em;text-align:center;user-select:all;-webkit-user-select:all;padding:8px 0}.pcode.dead{text-decoration:line-through;color:var(--muted)}
 .qr{display:grid;justify-items:center;gap:10px}.qr img{width:220px;height:220px;max-width:100%;border:10px solid #fff;border-radius:8px;box-shadow:0 2px 14px rgba(0,0,0,.15)}
 ol{margin:0;padding-left:1.2rem;font-size:.9rem}summary{cursor:pointer;font-weight:600;font-size:.9rem}details{border-top:1px solid var(--line);padding-top:8px}
 .flash{border-radius:10px;padding:10px 12px;font-weight:600;font-size:.9rem;background:var(--ok-bg);color:var(--ok)}.flash.bad{background:var(--bad-bg);color:var(--bad)}
