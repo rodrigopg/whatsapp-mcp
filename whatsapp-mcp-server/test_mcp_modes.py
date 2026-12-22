@@ -18,6 +18,7 @@ READ_TOOLS = {
     "get_contact_chats", "get_last_interaction", "get_message_context", "get_group_info",
     "resolve_contact", "check_whatsapp", "get_poll_votes", "list_matters", "review_next_messages",
     "suggest_favorites", "list_favorites", "list_chase_drafts",
+    "wait_for_messages",
 }
 
 
