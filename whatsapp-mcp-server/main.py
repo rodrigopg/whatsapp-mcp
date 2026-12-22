@@ -3,6 +3,7 @@ import hmac
 import os
 import sys
 from functools import wraps
+from threading import BoundedSemaphore
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP, Image
 import media_links
@@ -12,6 +13,7 @@ from oauth import install_oauth_routes, oauth_from_env
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
+    wait_for_messages_async as whatsapp_wait_for_messages_async,
     list_chats as whatsapp_list_chats,
     list_active_chats as whatsapp_list_active_chats,
     get_chat as whatsapp_get_chat,
@@ -77,6 +79,8 @@ else:
 # MCP_READONLY=true registers only the read tools; write tools are never exposed.
 _STATIC_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")  # read once, at import, like MCP_READONLY
 READONLY = os.environ.get("MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
+_WAIT_FOR_MESSAGES_LIMIT = 8
+_WAIT_FOR_MESSAGES_SLOTS = BoundedSemaphore(_WAIT_FOR_MESSAGES_LIMIT)
 
 
 def _threaded_tool(fn):
@@ -91,7 +95,7 @@ def read_tool(fn):
     # readOnlyHint lets Claude and ChatGPT skip the "this changes something" confirmation for pure reads.
     # structured_output=False: the return hints are loose (strings, dataclasses), so the SDK must not validate against them.
     mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False),
-             structured_output=False)(_threaded_tool(fn))
+             structured_output=False)(fn if asyncio.iscoroutinefunction(fn) else _threaded_tool(fn))
     return fn
 
 
@@ -156,6 +160,51 @@ def list_messages(
         context_after=context_after
     )
     return messages
+
+@read_tool
+async def wait_for_messages(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait in real time for incoming WhatsApp replies without polling.
+
+    The bridge resolves @lid and @s.whatsapp.net aliases automatically. Before calling
+    `send_message`, set `after` at least one second in the past to catch replies that
+    arrive between sending and starting the wait. `debounce_seconds` batches replies sent
+    in several short messages. Returns formatted messages or a timeout summary.
+    Each MCP process supports up to 8 simultaneous waits.
+
+    Args:
+        chat_jids: Up to 50 chat JIDs. Omit or pass an empty list to watch all chats.
+        after: RFC3339 catch-up timestamp with timezone, used when there is no stored cursor.
+        after_message_id: Resume after the stored message in timestamp, chat JID and message ID order.
+        after_chat_jid: Chat JID of the cursor message. Pass it when the same ID exists in multiple chats.
+        debounce_seconds: Seconds of quiet before returning a batch (0–300, default 15).
+        timeout_seconds: Maximum wait in seconds (1–600, default 300).
+        include_from_me: Include your own messages (default False).
+        limit: Maximum messages to return (1–50, default 20).
+    """
+    if not _WAIT_FOR_MESSAGES_SLOTS.acquire(blocking=False):
+        return f"Too many concurrent wait_for_messages calls (limit {_WAIT_FOR_MESSAGES_LIMIT})."
+    try:
+        return await whatsapp_wait_for_messages_async(
+            chat_jids=chat_jids,
+            after=after,
+            after_message_id=after_message_id,
+            debounce_seconds=debounce_seconds,
+            timeout_seconds=timeout_seconds,
+            include_from_me=include_from_me,
+            limit=limit,
+            after_chat_jid=after_chat_jid,
+        )
+    finally:
+        _WAIT_FOR_MESSAGES_SLOTS.release()
 
 @read_tool
 def list_chats(

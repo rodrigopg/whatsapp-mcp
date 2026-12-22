@@ -44,11 +44,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// qrState holds the latest QR code PNG in memory so /qr can serve it.
+// qrState holds the latest QR code PNG in memory; the /status panel embeds it in the page.
 var qrState struct {
 	sync.RWMutex
-	png       []byte // nil = not waiting for QR (already authenticated or not yet started)
-	connected bool
+	png []byte // nil = not waiting for QR (already authenticated or not yet started)
 }
 
 // Message represents a chat message for our client
@@ -286,9 +285,18 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	_, err := store.storeMessage(nil, id, chatJID, sender, content, timestamp, isFromMe,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
+	return err
+}
+
+// storeMessage fills event, when requested, from the row after recorded edits and before commit.
+// Its boolean reports whether the incoming message was written.
+func (store *MessageStore) storeMessage(event *liveMessageEvent, id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) (bool, error) {
 	// Only store if there's actual content or media
 	if chatJID == "status@broadcast" || (content == "" && mediaType == "") {
-		return nil
+		return false, nil
 	}
 
 	// Incoming content is empty (the common re-sync-of-audio case the
@@ -324,7 +332,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	// else wrote. An unknown author on either side still refreshes the row.
 	tx, err := store.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(
@@ -350,15 +358,28 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		revokedContent,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
 		fmt.Printf("StoreMessage: kept the stored message %q in %q, the incoming one has another author\n", id, chatJID)
 	}
 	if err = applyRecordedEdit(tx, id, chatJID); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	if n > 0 && event != nil {
+		row := tx.QueryRow(messageEventSelect+` WHERE m.id = ? AND m.chat_jid = ?`, id, chatJID)
+		if err := scanMessageEvent(row, event); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // Get messages from a chat
@@ -667,7 +688,7 @@ func sendWhatsAppContent(client *whatsmeow.Client, messageStore *MessageStore, r
 	// Multi-device echo via handleMessage doesn't fire on single-device accounts.
 	if messageStore != nil && client.Store != nil && client.Store.ID != nil {
 		// Same key as the incoming path, or a LID recipient splits the chat in two.
-		persistOutbound(messageStore, resolveToPN(client, recipientJID).String(), client.Store.ID.User, resp.ID, message, resp.Timestamp, msg, mentions)
+		persistOutbound(messageStore, resolveToPN(client, recipientJID).String(), client.Store.ID.User, resp.ID, message, resp.Timestamp, msg, mentions, recipientJID.ToNonAD().String())
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -676,17 +697,20 @@ func sendWhatsAppContent(client *whatsmeow.Client, messageStore *MessageStore, r
 // persistOutbound writes a message we just sent (text or media) to the local
 // store, media metadata included. Split out of sendWhatsAppMessage so the
 // stored row can be tested without a live WhatsApp client.
-func persistOutbound(store *MessageStore, chatJID, sender, id, content string, ts time.Time, msg *waProto.Message, mentions []string) {
+func persistOutbound(store *MessageStore, chatJID, sender, id, content string, ts time.Time, msg *waProto.Message, mentions []string, chatAliases ...string) {
 	if ensureErr := store.EnsureChat(chatJID, ts); ensureErr != nil {
 		fmt.Printf("Failed to ensure chat row: %v\n", ensureErr)
 	}
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
-	if storeErr := store.StoreMessage(
+	event := liveMessageEvent{aliasJIDs: chatAliases}
+	written, storeErr := store.storeMessage(&event,
 		id, chatJID, sender, content, ts, true,
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	); storeErr != nil {
+	)
+	if storeErr != nil {
 		fmt.Printf("Failed to persist outbound: %v\n", storeErr)
-	} else {
+	} else if written {
+		bridgeLiveEvents.Publish(event)
 		_ = store.TouchChatLastMessageTime(chatJID, ts)
 		if err := storeMentions(store.db, chatJID, id, mentions); err != nil {
 			fmt.Printf("Failed to persist outbound mentions: %v\n", err)
@@ -938,7 +962,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	emitWebhook(msg, chatJID, sender, content, mediaType) // opt-in, non-blocking (webhook.go)
 
 	// Store message in database
-	err := messageStore.StoreMessage(
+	var event liveMessageEvent
+	written, err := messageStore.storeMessage(&event,
 		msg.Info.ID,
 		chatJID,
 		sender,
@@ -958,7 +983,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		if chatErr := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp); chatErr != nil {
 			logger.Warnf("Failed to store chat: %v", chatErr)
 			stored = false
+		} else if name != "" {
+			event.ChatName = name
 		}
+	}
+	if written {
+		event.aliasJIDs = messageChatAliases(msg.Info.MessageSource, chatJID)
+		bridgeLiveEvents.Publish(event)
 	}
 	if jids := mentionedJIDs(msg.Message); err == nil && len(jids) > 0 {
 		if mErr := storeMentions(messageStore.db, chatJID, msg.Info.ID, jids); mErr != nil {
@@ -3378,14 +3409,22 @@ func handleHealthz(connected func() bool) http.HandlerFunc {
 	}
 }
 
+// registerHomeRedirects makes /status the bridge's home page: / and /qr (the old pairing page)
+// redirect there, and the panel shows the QR while not paired.
+func registerHomeRedirects(mux *http.ServeMux) {
+	toStatus := func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/status", http.StatusFound) }
+	mux.HandleFunc("GET /{$}", toStatus)
+	mux.HandleFunc("GET /qr", toStatus)
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, supervisor *connectionSupervisor, port int) {
 	statusPanel := newPanel(os.Getenv("API_AUTH_TOKEN"), os.Getenv("MCP_PUBLIC_URL"), func() statusInfo {
 		qrState.RLock()
-		hasQR := qrState.png != nil
+		qr := qrState.png
 		qrState.RUnlock()
 		si := statusInfo{Connected: client != nil && client.IsConnected() && client.IsLoggedIn(),
-			HasQR: hasQR, Uptime: time.Since(startedAt).Round(time.Second).String()}
+			QR: qr, Uptime: time.Since(startedAt).Round(time.Second).String()}
 		if client != nil && client.Store.ID != nil {
 			si.Account = maskAccount(client.Store.ID.User)
 			si.Paired = true
@@ -3402,56 +3441,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, super
 		return client != nil && client.IsConnected() && client.IsLoggedIn()
 	}))
 
-	// /qr — serves the current QR code as PNG (during pairing) or a status page (when connected).
-	// Open http://localhost:8080/qr in a browser to scan the QR code on first setup.
-	http.HandleFunc("/qr", func(w http.ResponseWriter, r *http.Request) {
-		qrState.RLock()
-		png := qrState.png
-		connected := qrState.connected
-		qrState.RUnlock()
-
-		if connected {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, `<!DOCTYPE html><html><body style="font-family:sans-serif;text-align:center;padding:4rem">
-<h2 style="color:#25d366">✓ WhatsApp connected</h2>
-<p>You can close this tab.</p></body></html>`)
-			return
-		}
-		if png == nil {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Refresh", "2")
-			fmt.Fprint(w, `<!DOCTYPE html><html><body style="font-family:sans-serif;text-align:center;padding:4rem">
-<h2>Waiting for QR code…</h2><p>This page refreshes automatically.</p></body></html>`)
-			return
-		}
-		// Serve an auto-refreshing HTML page that embeds the QR as a data URI.
-		// Refreshes every 20 s so a new QR is shown if the first one expires.
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<!DOCTYPE html><html><head>
-<meta http-equiv="refresh" content="20">
-<style>body{font-family:sans-serif;text-align:center;padding:2rem;background:#f0f0f0}
-img{border:8px solid white;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.2)}</style>
-</head><body>
-<h2>Scan with WhatsApp to connect</h2>
-<p>Open WhatsApp → Settings → Linked Devices → Link a Device</p>
-<img src="/qr.png" width="300" height="300" alt="QR Code">
-<p style="color:#888;font-size:.85rem">Page refreshes every 20 s</p>
-</body></html>`)
-	})
-
-	// /qr.png — raw PNG for embedding or direct download
-	http.HandleFunc("/qr.png", func(w http.ResponseWriter, r *http.Request) {
-		qrState.RLock()
-		png := qrState.png
-		qrState.RUnlock()
-		if png == nil {
-			http.Error(w, "QR not available", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Write(png)
-	})
+	registerHomeRedirects(http.DefaultServeMux)
 
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
@@ -4063,6 +4053,7 @@ img{border:8px solid white;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.2
 	registerFavoriteRoutes(messageStore.db, client)
 	registerSummaryRoute(messageStore.db, client)
 	registerDraftRoutes(messageStore, client)
+	registerEventRoutes(http.DefaultServeMux, eventRoutes{broker: &bridgeLiveEvents, messages: messageStore.db, client: client})
 	http.HandleFunc("/api/chat/delete", handleDeleteChat(client, messageStore))
 	http.HandleFunc("/api/chat/backfill", handleChatBackfill(client, messageStore))
 	http.HandleFunc("/api/appstate/resync", handleAppStateResync(client))
@@ -4134,7 +4125,7 @@ img{border:8px solid white;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,.2
 
 	// If BIND_ADDR is not loopback, an auth token is required — the /api/* routes
 	// can send messages and read message history, so anyone who can reach the port
-	// must present a bearer token. /qr, /qr.png, /status and /healthz stay open (pairing flow and liveness probe).
+	// must present a bearer token. /, /qr, /status and /healthz stay open (pairing flow and liveness probe).
 	authToken := os.Getenv("API_AUTH_TOKEN")
 	if bindAddr != "127.0.0.1" && bindAddr != "localhost" && authToken == "" {
 		fmt.Println("FATAL: BIND_ADDR is set to a non-loopback address but API_AUTH_TOKEN is not set. Refusing to start exposed without auth.")
@@ -4283,7 +4274,7 @@ func main() {
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
 
-	// Start REST API server early so /qr is available during the QR pairing flow.
+	// Start REST API server early so /status shows the QR during the pairing flow.
 	bridgePort := 8080
 	if portStr := os.Getenv("WHATSAPP_BRIDGE_PORT"); portStr != "" {
 		if p, err := fmt.Sscanf(portStr, "%d", &bridgePort); p != 1 || err != nil {
@@ -4302,7 +4293,14 @@ func main() {
 			os.Exit(1)
 		}
 
-		fmt.Printf("\nOpen http://localhost:%d/qr in your browser to scan the QR code.\n", bridgePort)
+		host := os.Getenv("BIND_ADDR")
+		switch host {
+		case "", "127.0.0.1":
+			host = "localhost"
+		case "0.0.0.0":
+			host = "<ip-deste-servidor>"
+		}
+		fmt.Printf("\nAbra http://%s:%d/status para conectar\n", host, bridgePort)
 
 		// Print QR code for pairing with phone
 		for evt := range qrChan {
@@ -4310,27 +4308,17 @@ func main() {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
 
-				// Generate PNG and store in memory for /qr endpoint.
+				// Kept in memory only; the /status panel embeds it.
 				if pngBytes, err := goqr.Encode(evt.Code, goqr.Medium, 512); err == nil {
 					qrState.Lock()
 					qrState.png = pngBytes
-					qrState.connected = false
 					qrState.Unlock()
-
-					// Also save to disk for convenience: inside store/, readable by this user only.
-					if qrFile, err := filepath.Abs(qrImagePath); err == nil && os.WriteFile(qrFile, pngBytes, 0o600) == nil {
-						fmt.Printf("\nQR also saved as image: %s\n", qrFile)
-						// #nosec G204 -- opens the QR image the bridge itself just wrote
-						_ = exec.Command("open", qrFile).Start()
-					}
 				}
 			} else if evt.Event == "success" {
-				os.Remove(qrImagePath)
 				pairedAtUnix.Store(time.Now().Unix())
 				clearLoggedOut()
 				qrState.Lock()
 				qrState.png = nil
-				qrState.connected = true
 				qrState.Unlock()
 				connected <- true
 				break
@@ -4354,9 +4342,6 @@ func main() {
 			logger.Errorf("Failed to connect: %v", err)
 			os.Exit(1)
 		}
-		qrState.Lock()
-		qrState.connected = true
-		qrState.Unlock()
 		connected <- true
 	}
 

@@ -57,11 +57,11 @@ uv --directory "<resolved INSTALL_DIR>/whatsapp-mcp-server" sync
 
 ## 3. Pair with WhatsApp
 
-Open `http://localhost:<resolved BRIDGE_PORT>/qr` in the user's default browser yourself (`open <url>` on macOS, `xdg-open` on Linux) — don't just print the URL and wait for them to open it. The page there already auto-refreshes every 20s with a fresh QR, so there's no need to save/serve a static PNG separately.
+Open `http://localhost:<resolved BRIDGE_PORT>/status` in the user's default browser yourself (`open <url>` on macOS, `xdg-open` on Linux) — don't just print the URL and wait for them to open it. The panel shows the QR and refreshes itself every 10 s with a fresh one.
 
 - The bridge listens on loopback only by design. On a headless/remote machine, `open`/`xdg-open` won't reach the user's actual browser — tell them to port-forward instead: `ssh -L <port>:localhost:<port> <host>` and open the URL locally themselves.
 
-Tell the user to scan it with WhatsApp (Settings → Linked Devices → Link a Device). Don't wait for them to say "done" — poll for it yourself: `curl -s http://localhost:<port>/qr` and check whether the response contains `WhatsApp connected` (the page's own success-state text) instead of the QR page. Poll every ~5s, up to the same 3-minute window the bridge itself waits before giving up on the pairing session (past that, tell the user the QR expired and to re-run this step — a fresh page load gets a new one).
+Tell the user to scan it with WhatsApp (Settings → Linked Devices → Link a Device). Don't wait for them to say "done" — poll for it yourself: `curl -s http://localhost:<port>/healthz` and check whether the JSON has `"connected":true`. Poll every ~5s, up to the same 3-minute window the bridge itself waits before giving up on the pairing session (past that, tell the user the QR expired and to re-run this step — a fresh page load gets a new one).
 
 ## 4. Register the MCP server in Claude Code
 
