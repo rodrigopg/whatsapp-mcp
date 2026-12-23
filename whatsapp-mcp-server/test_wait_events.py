@@ -130,6 +130,35 @@ class WaitForMessages(unittest.TestCase):
         with self.assertRaisesRegex(whatsapp.BridgeError, "Bridge request timed out"):
             whatsapp.wait_for_messages()
 
+    def test_bridge_failures_are_sanitized(self):
+        secret = "PRIVATE_MESSAGE"
+        self.response.headers = {}
+        self.response.text = secret
+        for status, body, expected in (
+            (400, {"success": False, "message": secret}, "Invalid bridge request"),
+            (400, {"success": False, "message": "invalid after timestamp"}, "invalid after timestamp"),
+            (401, {"message": secret}, "authentication"),
+            (500, {"message": secret}, "HTTP 500"),
+            (200, {"success": False, "message": secret}, "operation failed"),
+            (200, {"message": secret}, "operation failed"),
+            (200, [secret], "invalid response"),
+        ):
+            self.response.status_code = status
+            self.response.json.return_value = body
+            with self.subTest(status=status, body=body), \
+                    self.assertLogs("whatsapp", level="WARNING") as logs, \
+                    self.assertRaisesRegex(whatsapp.BridgeError, expected) as raised:
+                whatsapp.wait_for_messages()
+            self.assertNotIn(secret, str(raised.exception))
+            self.assertNotIn(secret, " ".join(logs.output))
+
+        self.post.side_effect = httpx.ConnectError(secret)
+        with self.assertLogs("whatsapp", level="WARNING") as logs, \
+                self.assertRaisesRegex(whatsapp.BridgeError, "unavailable") as raised:
+            whatsapp.wait_for_messages()
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertNotIn(secret, " ".join(logs.output))
+
     def test_mcp_tool_is_read_only_and_calls_the_bridge_in_both_modes(self):
         for env in ({}, {"MCP_READONLY": "true"}):
             with self.subTest(env=env):
