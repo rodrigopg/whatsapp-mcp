@@ -25,6 +25,13 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
   processo fica "active" no systemd/launchd **sem porta nenhuma aberta** — checar `ss -tln`
   além do status do serviço. Se usar systemd, adicionar `After=`/`Wants=` pro serviço da sua VPN.
 
+## Updating a running install
+
+- There are two halves: the bridge binary and `whatsapp-mcp-server/`. Swapping the binary does not update a long-running HTTP connector (`MCP_TRANSPORT=streamable-http`): update its files and restart that service too, or it keeps serving the old tools. Stdio clients pick the new code up in their next session.
+- Copy `store/messages.db` (with `-wal`/`-shm`) with the bridge stopped before swapping: startup code may migrate or delete rows, and an older binary cannot undo that.
+- **HTTP connector behind a reverse proxy on another address** (for example a proxy container reaching the host through a Docker bridge): set `FORWARDED_ALLOW_IPS` to that proxy's address in the connector's environment. The default trusts only loopback, so every visitor shares the proxy's address and one person's wrong passphrases lock the sign-in for everybody. Check the access log: it must show the visitor's address, not the proxy's.
+- A send refused with an error this repo does not contain: check what actually runs before reading code (`systemctl cat <unit>` for drop-ins that replace `ExecStart` or add variables, `readlink /proc/<pid>/exe`).
+
 ## Host Linux (VM de dev) vs macOS
 
 - Doc da seção launchd descreve o setup **macOS**. VMs Linux não têm launchd — a bridge roda
@@ -61,6 +68,7 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
 
 - `cd whatsapp-bridge && go build -o whatsapp-bridge .` — recompilar após mudar main.go (binário stale não tem fixes).
 - `go run main.go` = dev (binário temp em /var/folders, morre ao fechar terminal). Loga no terminal, NÃO em arquivo → recover_audios não funciona com go run.
+- The binary has no `--version`: running it to check starts a real bridge and creates a `store/` in the current folder. Use `go version <binary>` (Go toolchain) or compare checksums.
 - Matar órfãos de porta: `lsof -ti TCP:${WHATSAPP_BRIDGE_PORT:-8080} | xargs kill`. `go run` spawna child `main` que sobrevive ao kill do pai.
 
 ## install.sh (para outros)
@@ -78,7 +86,7 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
 
 - One path only: `http://localhost:8080/status` (the panel embeds the QR as a `data:` URL while not paired; `/` and `/qr` redirect there). The QR lives in memory only, nothing is written to disk; the terminal still prints it as text. The QR rotates every ~20 s, the panel refreshes every 10 s.
 - Remote bridge: `/status` is **always open without auth** even with `API_AUTH_TOKEN` set (it is the pairing flow) — reach it through an SSH tunnel (`ssh -L 8080:<bind-addr>:<port> <host>`) or directly over the private network if your machine is on it.
-- **Re-pairing:** a QR is only issued at startup when `client.Store.ID == nil` (no session in `whatsapp.db`). A remote logout deletes the session but does NOT re-enter the QR loop at runtime, so `/status` shows no new QR. Restart the process (`kill <pid>`; systemd/launchd with auto-restart brings it back). A logout from the phone already clears `whatsmeow_device`; the bridge then starts clean and issues a QR.
+- **Re-pairing:** when WhatsApp unlinks the device (from the phone, or all devices at once), the bridge deletes the session and exits with code 1; the service manager restarts it and `/status` offers a new QR and the phone code. Without auto-restart, start it again by hand. After that it stays up and renews the QR in-process (`pairLoop`, see `bridge-go.md`).
 - History sync ao parear é limitado (poucas msgs/conversas recentes), não histórico completo — normal do multi-device. Backup `messages.db` antes (INSERT OR REPLACE pode sobrescrever).
 
 ## DNS GitHub (rede do Rodrigo)
