@@ -111,7 +111,7 @@ type diagResult struct {
 	Detail string // plain-words cause when not OK, in Portuguese; the page translates it
 	Status int    // HTTP status for the %d in Detail; 0 when it has none
 	Took   string
-	At     string
+	At     time.Time
 }
 
 // diagnoseConnector fetches the connector's OAuth metadata through its public address. A pass
@@ -119,7 +119,7 @@ type diagResult struct {
 // this host; it does not prove the AI vendor's network reaches it, nor the connector passphrase.
 func diagnoseConnector(ctx context.Context, client *http.Client, publicURL string) diagResult {
 	start := time.Now()
-	res := diagResult{At: start.In(brt).Format("15:04 BRT")}
+	res := diagResult{At: start}
 	if publicURL == "" {
 		res.Detail = "O endereço público do conector não está configurado (MCP_PUBLIC_URL)."
 		return res
@@ -427,6 +427,7 @@ type panelView struct {
 	Flash        string
 	FlashBad     bool
 	Diag         *diagResult
+	DiagAt       string
 	LastAPI      string
 	CodeOpen     bool // the phone code form shows: not paired, nothing holding pairing back
 	Code         codeView
@@ -498,9 +499,10 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 	v.Flash, v.FlashBad = flashText(v.Lang, r.URL.Query().Get("m"))
 	if !si.LastMsgAt.IsZero() {
 		v.StallHours = int(now.Sub(si.LastMsgAt).Hours())
+		v.LastMsg = si.LastMsgAt.In(v.loc).Format(tr(v.Lang, "02/01 15:04:05"))
 	}
 	if !si.LoggedOutAt.IsZero() {
-		v.LoggedOut = si.LoggedOutAt.In(brt).Format(tr(v.Lang, "02/01 às 15:04"))
+		v.LoggedOut = si.LoggedOutAt.In(v.loc).Format(tr(v.Lang, "02/01 às 15:04"))
 	}
 	if v.CodeOpen = p.pairer != nil && !si.Paired && !si.Stopped && si.Held == 0; v.CodeOpen {
 		tok := ""
@@ -515,7 +517,7 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 			v.ConnectorURL = p.publicURL + "/mcp"
 		}
 		if t := unixTime(&lastAPIUnix); !t.IsZero() {
-			v.LastAPI = t.In(brt).Format("02/01 15:04 BRT")
+			v.LastAPI = t.In(v.loc).Format(tr(v.Lang, "02/01 15:04"))
 		}
 		p.mu.Lock()
 		if p.diag != nil {
@@ -523,7 +525,7 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 			if d.Detail = tr(v.Lang, d.Detail); d.Status != 0 {
 				d.Detail = fmt.Sprintf(d.Detail, d.Status)
 			}
-			v.Diag = &d
+			v.Diag, v.DiagAt = &d, d.At.In(v.loc).Format("15:04")
 		}
 		p.mu.Unlock()
 	}
@@ -536,7 +538,7 @@ func (p *panel) page(w http.ResponseWriter, r *http.Request) {
 
 const panelHTML = `<!DOCTYPE html><html lang="[[pt-BR]]"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-{{if .Refresh}}<noscript><meta http-equiv="refresh" content="10"></noscript>{{end}}<title>[[Seu WhatsApp]]</title>
+{{if .Refresh}}<noscript><meta http-equiv="refresh" content="10"></noscript>{{end}}<title>[[Seu WhatsApp]]</title>{{template "tz"}}
 <style>{{template "css"}}</style></head><body><div class="p">
 <header><b>[[Seu WhatsApp]]</b>{{if .Account}}<span class="acct">{{.Account}}</span>{{end}}{{template "langs" .}}</header>
 {{template "nav" "home"}}
@@ -594,11 +596,11 @@ const panelHTML = `<!DOCTYPE html><html lang="[[pt-BR]]"><head>
 <form class="row" method="post" action="/status/diagnose"><button>{{if .Diag}}[[Testar de novo]]{{else}}[[Testar agora]]{{end}}</button></form>
 {{with .Diag}}{{if .OK}}<div class="result ok"><b>[[Sim, o caminho até você está aberto]]</b><p>[[Endereço público respondeu em {{.Took}}: DNS, certificado, túnel e conector no ar.]]</p>
 {{else}}<div class="result bad"><b>[[Não, o Claude não consegue chegar até você]]</b><p>{{.Detail}}</p><p class="fine">[[O WhatsApp continua guardando suas mensagens; nada se perde enquanto isso.]]</p>{{end}}
-<p class="fine">[[Testado a partir deste servidor às {{.At}}. Não confere a senha do conector.]]</p></div>{{end}}
+<p class="fine">[[Testado a partir deste servidor às {{$.DiagAt}}. Não confere a senha do conector.]]</p></div>{{end}}
 <dl><dt>[[Último acesso à API]]</dt><dd>{{if .LastAPI}}{{.LastAPI}}{{else}}[[nenhum desde que a bridge ligou]]{{end}}</dd></dl>
 <p class="fine">[[Inclui a transcrição de áudios, que usa a mesma chave.]]</p></section>{{end}}
 </div>
-<footer><span>[[Horários em BRT]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
+<footer><span>[[Horários em {{.Zone}}]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
 </div>
 <script>[].forEach.call(document.querySelectorAll("[data-copy]"),function(c){c.onclick=function(){var i=document.getElementById(c.dataset.copy),v=i.value||i.textContent.replace("-",""),ok=function(){c.textContent="[[Copiado]]"};
 (navigator.clipboard?navigator.clipboard.writeText(v):Promise.reject()).then(ok,function(){if(i.select){i.focus();i.select()}try{document.execCommand("copy");ok()}catch(e){}})}});

@@ -75,7 +75,7 @@ func seedInsights(t *testing.T, db *sql.DB) {
 func TestLoadInsights(t *testing.T) {
 	db := insightsDB(t)
 	seedInsights(t, db)
-	in, err := loadInsights(db, 7, insightsNow, "pt")
+	in, err := loadInsights(db, 7, insightsNow, "pt", brt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,10 +111,10 @@ func TestLoadInsights(t *testing.T) {
 		t.Errorf("waiting wrong: old %d %+v", in.WaitingOld, in.Waiting)
 	}
 
-	if in90, _ := loadInsights(db, 90, insightsNow, "pt"); in90.Rec != 9 || len(in90.Daily) != 90 {
+	if in90, _ := loadInsights(db, 90, insightsNow, "pt", brt); in90.Rec != 9 || len(in90.Daily) != 90 {
 		t.Errorf("90 days: rec %d, %d days", in90.Rec, len(in90.Daily))
 	}
-	empty, err := loadInsights(insightsDB(t), 30, insightsNow, "pt")
+	empty, err := loadInsights(insightsDB(t), 30, insightsNow, "pt", brt)
 	if err != nil || empty.Rec+empty.Sent != 0 || empty.Reply != "" || len(empty.Daily) != 30 || len(empty.Top) != 0 {
 		t.Errorf("empty database: %v %+v", err, empty)
 	}

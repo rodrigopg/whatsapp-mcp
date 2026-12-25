@@ -13,7 +13,7 @@ import (
 const insightChats = `chat_jid NOT LIKE '%@broadcast' AND chat_jid NOT LIKE '%@newsletter'`
 
 type dayCount struct {
-	Label     string // DD/MM, BRT
+	Label     string // day and month
 	Rec, Sent int
 }
 
@@ -32,7 +32,7 @@ type insights struct {
 	Rec, Sent, Chats, Groups int
 	Reply                    string // median time to answer in direct chats; "" when there is no pair to measure
 	Daily                    []dayCount
-	Heat                     [7][24]int // Monday first, BRT hour
+	Heat                     [7][24]int // Monday first, hours of the day
 	Top                      []topChat
 	Waiting                  []waitingItem
 	WaitingOld               int // open for more than a day
@@ -41,10 +41,10 @@ type insights struct {
 
 // ponytail: every query filters on julianday(timestamp), a full scan of messages per page view.
 // Fine for one owner and a few hundred thousand rows; add a stored epoch column if it gets slow.
-func loadInsights(db *sql.DB, days int, now time.Time, lang string) (insights, error) {
+func loadInsights(db *sql.DB, days int, now time.Time, lang string, loc *time.Location) (insights, error) {
 	var in insights
-	now = now.In(brt)
-	first := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, brt).AddDate(0, 0, -(days - 1))
+	now = now.In(loc)
+	first := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -(days - 1))
 	where := ` FROM messages WHERE ` + insightChats + ` AND julianday(timestamp) >= julianday(?)`
 	cut := first.UTC().Format(time.RFC3339)
 
@@ -56,30 +56,32 @@ func loadInsights(db *sql.DB, days int, now time.Time, lang string) (insights, e
 		return in, err
 	}
 
+	// Quarter-hour slots, because some zones are 30 or 45 minutes off; Go then applies the zone, summer time included.
 	byDay := map[string]dayCount{}
-	rows, err := db.Query(`SELECT strftime('%d/%m', timestamp, '-3 hours'), CAST(strftime('%w', timestamp, '-3 hours') AS INTEGER),
-		CAST(strftime('%H', timestamp, '-3 hours') AS INTEGER), SUM(is_from_me = 0), SUM(is_from_me = 1)`+where+` GROUP BY 1, 2, 3`, cut)
+	rows, err := db.Query(`SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 900, SUM(is_from_me = 0), SUM(is_from_me = 1)`+where+` GROUP BY 1`, cut)
 	if err != nil {
 		return in, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var day sql.NullString
-		var wd, hour, rec, sent int
-		if err := rows.Scan(&day, &wd, &hour, &rec, &sent); err != nil {
+		var slot sql.NullInt64
+		var rec, sent int
+		if err := rows.Scan(&slot, &rec, &sent); err != nil {
 			return in, err
 		}
-		if !day.Valid { // a timestamp SQLite cannot parse
+		if !slot.Valid { // a timestamp SQLite cannot parse
 			continue
 		}
-		d := byDay[day.String]
+		at := time.Unix(slot.Int64*900, 0).In(loc)
+		day := at.Format(time.DateOnly)
+		d := byDay[day]
 		d.Rec, d.Sent = d.Rec+rec, d.Sent+sent
-		byDay[day.String] = d
-		in.Heat[(wd+6)%7][hour] += rec + sent // %w starts on Sunday
+		byDay[day] = d
+		in.Heat[(int(at.Weekday())+6)%7][at.Hour()] += rec + sent // Weekday starts on Sunday
 	}
 	for d := first; !d.After(now); d = d.AddDate(0, 0, 1) {
-		c := byDay[d.Format("02/01")]
-		c.Label = d.Format("02/01")
+		c := byDay[d.Format(time.DateOnly)]
+		c.Label = d.Format(tr(lang, "02/01"))
 		in.Daily = append(in.Daily, c)
 	}
 
@@ -282,7 +284,7 @@ func (p *panel) insightsPage(w http.ResponseWriter, r *http.Request) {
 		fmt.Sscan(d, &v.Days)
 	}
 	if v.Authed && p.db != nil { // nothing about the conversations may reach an open page
-		in, err := loadInsights(p.db, v.Days, p.now(), v.Lang)
+		in, err := loadInsights(p.db, v.Days, p.now(), v.Lang, v.loc)
 		if err != nil {
 			fmt.Printf("insights: %v\n", err)
 			v.Failed = true
@@ -309,7 +311,7 @@ func (p *panel) insightsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 const insightsHTML = `<!DOCTYPE html><html lang="[[pt-BR]]"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>[[Insights · Seu WhatsApp]]</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>[[Insights · Seu WhatsApp]]</title>{{template "tz"}}
 <style>{{template "css"}}
 :root{--c1:#2a78d6;--c2:#eb6834;--h0:#e8eef5;--h1:#b7d3f6;--h2:#6da7ec;--h3:#2a78d6;--h4:#104281}
 @media (prefers-color-scheme:dark){:root{--c1:#3987e5;--c2:#d95926;--h0:#1d2a36;--h1:#0d366b;--h2:#256abf;--h3:#5598e7;--h4:#b7d3f6}}
@@ -364,5 +366,5 @@ svg{width:100%;height:auto;display:block}svg text{font-size:10px;fill:var(--mute
 <section class="card"><h2>[[Áudios recebidos]]</h2><dl><dt>[[Recebidos]]</dt><dd>{{.Audio}}</dd><dt>[[Transcritos]]</dt><dd>{{.Transcribed}}{{if .Audio}} ({{.TranscribedPct}}%){{end}}</dd></dl></section>
 <p class="fine wide">[[Tudo é calculado neste servidor a partir das mensagens guardadas. Nenhum número sai daqui.]]</p>
 {{end}}
-<footer><span>[[Horários em BRT]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
+<footer><span>[[Horários em {{.Zone}}]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
 </div></body></html>`

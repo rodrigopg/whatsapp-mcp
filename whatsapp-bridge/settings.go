@@ -171,7 +171,9 @@ func readOnlyGuard(st *settingsStore, next http.Handler) http.Handler {
 
 // connectedApp is one OAuth client of the remote connector that still holds a valid token.
 type connectedApp struct {
-	ID, Name, Until string
+	ID, Name string
+	Expires  time.Time
+	Until    string // Expires as the page shows it
 }
 
 // The remote connector (whatsapp-mcp-server/oauth.py) keeps its clients and tokens in a SQLite file
@@ -213,7 +215,7 @@ func listConnectedApps(path string, now time.Time) ([]connectedApp, error) {
 		if name == "chatgpt.com" {
 			name = "ChatGPT"
 		}
-		apps = append(apps, connectedApp{ID: id, Name: name, Until: time.Unix(until, 0).In(brt).Format("02/01")})
+		apps = append(apps, connectedApp{ID: id, Name: name, Expires: time.Unix(until, 0)})
 	}
 	return apps, rows.Err()
 }
@@ -371,6 +373,9 @@ func (p *panel) settingsView(r *http.Request) settingsView {
 		if err != nil {
 			fmt.Printf("settings: list connector apps: %v\n", err)
 		}
+		for i := range apps {
+			apps[i].Until = apps[i].Expires.In(v.loc).Format(tr(v.Lang, "02/01"))
+		}
 		v.Apps, v.AppsFailed = apps, err != nil
 	}
 	return v
@@ -396,7 +401,7 @@ func (p *panel) renderSettings(w http.ResponseWriter, v settingsView) {
 }
 
 const settingsHTML = `<!DOCTYPE html><html lang="[[pt-BR]]"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>[[Configurações · Seu WhatsApp]]</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>[[Configurações · Seu WhatsApp]]</title>{{if not .NewKey}}{{template "tz"}}{{end}}
 <style>{{template "css"}}
 .head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .badge{font-size:.72rem;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
@@ -457,7 +462,7 @@ form.stack{display:grid;gap:12px;justify-items:start}form.stack .field{width:100
 <label class="sel">[[Digite {{.Word}} para confirmar]]<input name="confirm" autocomplete="off" autocapitalize="characters" required></label>
 <button class="bad">[[Desconectar agora]]</button></form></details></section>
 </div>{{end}}
-<footer><span>[[Horários em BRT]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
+<footer><span>[[Horários em {{.Zone}}]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
 </div></body></html>`
 
 type stallOption struct {

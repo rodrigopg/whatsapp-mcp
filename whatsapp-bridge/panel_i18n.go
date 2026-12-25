@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // The panel is written in Portuguese and the Portuguese text is the key of its translations below.
@@ -49,6 +50,7 @@ func parsePanel() map[string]*template.Template {
 	out := make(map[string]*template.Template, len(panelLanguages))
 	for _, l := range panelLanguages {
 		t := template.Must(template.New("panel").Parse(localize(l.Code, panelHTML)))
+		template.Must(t.New("tz.html").Parse(tzHTML))
 		template.Must(t.New("settings").Parse(localize(l.Code, settingsHTML)))
 		template.Must(t.New("insights").Parse(localize(l.Code, insightsHTML)))
 		out[l.Code] = t
@@ -106,15 +108,18 @@ type langLink struct {
 	Current                bool
 }
 
-// pageLang is embedded in every page view.
+// pageLang is embedded in every page view: the language and time zone of this browser.
 type pageLang struct {
 	Lang  string
+	Zone  string
+	loc   *time.Location
 	Langs []langLink
 }
 
 // newPageLang builds the switcher of the page at path, keeping its other query parameters.
 func newPageLang(r *http.Request, path string) pageLang {
-	v := pageLang{Lang: panelLang(r)}
+	v := pageLang{Lang: panelLang(r), loc: panelZone(r)}
+	v.Zone = zoneLabel(time.Now().In(v.loc))
 	q := r.URL.Query()
 	q.Del("m") // a one-time message
 	for _, l := range panelLanguages {
@@ -135,7 +140,7 @@ var panelStrings = map[string]translation{
 	"Início":                       {"Home", "Главная"},
 	"Insights":                     {"Insights", "Статистика"},
 	"Configurações":                {"Settings", "Настройки"},
-	"Horários em BRT":              {"Times in BRT (UTC-3)", "Время указано по Бразилиа, BRT (UTC-3)"},
+	"Horários em {{.Zone}}":        {"Times in {{.Zone}}", "Часовой пояс: {{.Zone}}"},
 	"Sair do painel":               {"Sign out", "Выйти из панели"},
 	"Chave do painel":              {"Panel key", "Ключ панели"},
 	"Entrar":                       {"Sign in", "Войти"},
@@ -265,12 +270,15 @@ var panelStrings = map[string]translation{
 		"Публичный адрес ответил за {{.Took}}: DNS, сертификат, туннель и коннектор работают."},
 	"Não, o Claude não consegue chegar até você":                                 {"No, Claude cannot reach you", "Нет, Claude не может до вас достучаться"},
 	"O WhatsApp continua guardando suas mensagens; nada se perde enquanto isso.": {"Your messages are still being saved; nothing is lost in the meantime.", "Сообщения продолжают сохраняться, ничего не теряется."},
-	"Testado a partir deste servidor às {{.At}}. Não confere a senha do conector.": {
-		"Tested from this server at {{.At}}. The connector passphrase is not checked.", "Проверено с этого сервера в {{.At}}. Пароль коннектора не проверяется."},
+	"Testado a partir deste servidor às {{$.DiagAt}}. Não confere a senha do conector.": {
+		"Tested from this server at {{$.DiagAt}}. The connector passphrase is not checked.", "Проверено с этого сервера в {{$.DiagAt}}. Пароль коннектора не проверяется."},
 	"Último acesso à API":                                    {"Last API access", "Последнее обращение к API"},
 	"nenhum desde que a bridge ligou":                        {"none since the bridge started", "не было с запуска моста"},
 	"Inclui a transcrição de áudios, que usa a mesma chave.": {"Includes audio transcription, which uses the same key.", "Включая расшифровку аудио: она использует тот же ключ."},
-	"02/01 às 15:04":                                         {"Jan 2 at 15:04", "02.01 в 15:04"},
+	"02/01":          {"Jan 2", "02.01"},
+	"02/01 15:04":    {"Jan 2, 15:04", "02.01 15:04"},
+	"02/01 15:04:05": {"Jan 2, 15:04:05", "02.01 15:04:05"},
+	"02/01 às 15:04": {"Jan 2 at 15:04", "02.01 в 15:04"},
 
 	// connector test
 	"O endereço público do conector não está configurado (MCP_PUBLIC_URL).": {"The connector's public address is not set (MCP_PUBLIC_URL).", "Публичный адрес коннектора не задан (MCP_PUBLIC_URL)."},
@@ -334,7 +342,7 @@ var panelStrings = map[string]translation{
 		"Чтобы видеть и отключать здесь Claude и ChatGPT, в установке нужно указать, где коннектор хранит доступы (MCP_OAUTH_DB)."},
 	"Não consegui ler os acessos do conector agora.": {"Could not read the connector's logins right now.", "Сейчас не удалось прочитать доступы коннектора."},
 	"Nenhum app conectado pela internet agora.":      {"No app is connected over the internet right now.", "Сейчас нет приложений, подключённых через интернет."},
-	"acesso válido até {{.Until}}":                   {"access valid until {{.Until}} (day/month)", "доступ действует до {{.Until}}"},
+	"acesso válido até {{.Until}}":                   {"access valid until {{.Until}}", "доступ действует до {{.Until}}"},
 	"Desligar":                                       {"Disconnect", "Отключить"},
 	"Desligar tira o acesso na hora; para voltar, o app pede a senha do conector de novo. Apps ligados direto neste computador não aparecem aqui.": {
 		"Disconnecting removes access at once; to come back, the app asks for the connector passphrase again. Apps connected directly on this computer are not listed here.",
