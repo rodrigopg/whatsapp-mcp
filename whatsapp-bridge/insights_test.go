@@ -75,7 +75,7 @@ func seedInsights(t *testing.T, db *sql.DB) {
 func TestLoadInsights(t *testing.T) {
 	db := insightsDB(t)
 	seedInsights(t, db)
-	in, err := loadInsights(db, 7, insightsNow)
+	in, err := loadInsights(db, 7, insightsNow, "pt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,17 +111,17 @@ func TestLoadInsights(t *testing.T) {
 		t.Errorf("waiting wrong: old %d %+v", in.WaitingOld, in.Waiting)
 	}
 
-	if in90, _ := loadInsights(db, 90, insightsNow); in90.Rec != 9 || len(in90.Daily) != 90 {
+	if in90, _ := loadInsights(db, 90, insightsNow, "pt"); in90.Rec != 9 || len(in90.Daily) != 90 {
 		t.Errorf("90 days: rec %d, %d days", in90.Rec, len(in90.Daily))
 	}
-	empty, err := loadInsights(insightsDB(t), 30, insightsNow)
+	empty, err := loadInsights(insightsDB(t), 30, insightsNow, "pt")
 	if err != nil || empty.Rec+empty.Sent != 0 || empty.Reply != "" || len(empty.Daily) != 30 || len(empty.Top) != 0 {
 		t.Errorf("empty database: %v %+v", err, empty)
 	}
 }
 
 func TestInsightsChart(t *testing.T) {
-	bars, grid := buildChart([]dayCount{{Label: "21/11", Rec: 30, Sent: 12}, {Label: "22/11"}})
+	bars, grid := buildChart([]dayCount{{Label: "21/11", Rec: 30, Sent: 12}, {Label: "22/11"}}, "pt")
 	if len(grid) != 3 || grid[0].Value != 0 || grid[1].Value != 25 || grid[2].Value != 50 || grid[2].Y != "6.0" || grid[0].Y != "152.0" {
 		t.Errorf("grid wrong: %+v", grid)
 	}
@@ -134,11 +134,11 @@ func TestInsightsChart(t *testing.T) {
 	}
 	var heat [7][24]int
 	heat[0][9], heat[0][10], heat[6][23] = 100, 26, 1
-	rows := buildHeat(heat)
+	rows := buildHeat(heat, "pt")
 	if rows[0].Cells[9].Level != 4 || rows[0].Cells[10].Level != 2 || rows[6].Cells[23].Level != 1 || rows[1].Cells[0].Level != 0 || rows[6].Day != "Dom" {
 		t.Errorf("heat levels wrong")
 	}
-	if buildHeat([7][24]int{})[0].Cells[0].Level != 0 {
+	if buildHeat([7][24]int{}, "pt")[0].Cells[0].Level != 0 {
 		t.Error("empty heat map must not divide by zero or light up")
 	}
 }
