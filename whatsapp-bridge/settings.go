@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"net/http"
 	"net/url"
 	"os"
@@ -172,7 +171,9 @@ func readOnlyGuard(st *settingsStore, next http.Handler) http.Handler {
 
 // connectedApp is one OAuth client of the remote connector that still holds a valid token.
 type connectedApp struct {
-	ID, Name, Until string
+	ID, Name string
+	Expires  time.Time
+	Until    string // Expires as the page shows it
 }
 
 // The remote connector (whatsapp-mcp-server/oauth.py) keeps its clients and tokens in a SQLite file
@@ -214,10 +215,7 @@ func listConnectedApps(path string, now time.Time) ([]connectedApp, error) {
 		if name == "chatgpt.com" {
 			name = "ChatGPT"
 		}
-		if name == "" {
-			name = "App sem nome"
-		}
-		apps = append(apps, connectedApp{ID: id, Name: name, Until: time.Unix(until, 0).In(brt).Format("02/01")})
+		apps = append(apps, connectedApp{ID: id, Name: name, Expires: time.Unix(until, 0)})
 	}
 	return apps, rows.Err()
 }
@@ -316,7 +314,7 @@ func (p *panel) unpair(w http.ResponseWriter, r *http.Request) {
 	if !p.allowed(w, r) {
 		return
 	}
-	if strings.TrimSpace(r.FormValue("confirm")) != unpairWord {
+	if strings.TrimSpace(r.FormValue("confirm")) != tr(panelLang(r), unpairWord) {
 		back(w, r, "confirm")
 		return
 	}
@@ -327,13 +325,14 @@ func (p *panel) unpair(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	fmt.Fprint(w, `<!DOCTYPE html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="10;url=/status"><title>Desconectado</title>
+	fmt.Fprint(w, localize(panelLang(r), `<!DOCTYPE html><html lang="[[pt-BR]]"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="10;url=/status"><title>[[Desconectado]]</title>
 <body style="font:16px system-ui,sans-serif;max-width:30rem;margin:15vh auto;padding:0 16px">
-<h1>WhatsApp desconectado</h1><p>A bridge está reiniciando. Esta página volta sozinha para o painel em 10 s, onde aparece o novo código QR.</p></body></html>`)
+<h1>[[WhatsApp desconectado]]</h1><p>[[A bridge está reiniciando. Esta página volta sozinha para o painel em 10 s, onde aparece o novo código QR.]]</p></body></html>`))
 }
 
 type settingsView struct {
+	pageLang
 	Account          string
 	Authed, HasToken bool
 	Flash            string
@@ -353,15 +352,17 @@ type settingsView struct {
 }
 
 func (p *panel) settingsView(r *http.Request) settingsView {
-	v := settingsView{Account: p.info().Account, Authed: p.authed(r), HasToken: p.keyed(), Word: unpairWord}
-	v.Flash, v.FlashBad = flashText(r.URL.Query().Get("m"))
+	v := settingsView{pageLang: newPageLang(r, "/status/settings"), Account: p.info().Account, Authed: p.authed(r), HasToken: p.keyed()}
+	v.Word = tr(v.Lang, unpairWord)
+	v.Flash, v.FlashBad = flashText(v.Lang, r.URL.Query().Get("m"))
 	if !v.Authed { // nothing below may reach an open page
 		return v
 	}
 	s := p.set.get()
 	v.Stall, v.ReadOnly = int(s.stallAfter().Hours()), s.ReadOnly
 	v.Transcribe, v.Outgoing, v.Language = !s.TranscribeOff, s.outgoing(), s.language()
-	v.Languages = [][2]string{{"pt", "Português"}, {"auto", "Detectar sozinho"}, {"en", "Inglês"}, {"es", "Espanhol"}}
+	v.Languages = [][2]string{{"pt", tr(v.Lang, "Português")}, {"auto", tr(v.Lang, "Detectar sozinho")},
+		{"en", tr(v.Lang, "Inglês")}, {"es", tr(v.Lang, "Espanhol")}}
 	if !strings.Contains("pt auto en es", v.Language) {
 		v.Languages = append(v.Languages, [2]string{v.Language, v.Language})
 	}
@@ -371,6 +372,9 @@ func (p *panel) settingsView(r *http.Request) settingsView {
 		apps, err := listConnectedApps(p.oauthDB, p.now())
 		if err != nil {
 			fmt.Printf("settings: list connector apps: %v\n", err)
+		}
+		for i := range apps {
+			apps[i].Until = apps[i].Expires.In(v.loc).Format(tr(v.Lang, "02/01"))
 		}
 		v.Apps, v.AppsFailed = apps, err != nil
 	}
@@ -382,6 +386,9 @@ func (p *panel) settingsPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if switchLang(w, r) {
+		return
+	}
 	p.renderSettings(w, p.settingsView(r))
 }
 
@@ -390,11 +397,11 @@ func (p *panel) renderSettings(w http.ResponseWriter, v settingsView) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
-	panelTmpl.ExecuteTemplate(w, "settings", v)
+	panelTmpl[v.Lang].ExecuteTemplate(w, "settings", v)
 }
 
-var _ = template.Must(panelTmpl.New("settings").Parse(`<!DOCTYPE html><html lang="pt-BR"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Configurações · Seu WhatsApp</title>
+const settingsHTML = `<!DOCTYPE html><html lang="[[pt-BR]]"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>[[Configurações · Seu WhatsApp]]</title>{{if not .NewKey}}{{template "tz"}}{{end}}
 <style>{{template "css"}}
 .head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .badge{font-size:.72rem;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
@@ -408,61 +415,61 @@ select:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 code.key{font:600 1rem ui-monospace,monospace;word-break:break-all;user-select:all}
 form.stack{display:grid;gap:12px;justify-items:start}form.stack .field{width:100%}
 </style></head><body><div class="p">
-<header><b>Seu WhatsApp</b>{{if .Account}}<span class="acct">{{.Account}}</span>{{end}}</header>
+<header><b>[[Seu WhatsApp]]</b>{{if .Account}}<span class="acct">{{.Account}}</span>{{end}}{{template "langs" .}}</header>
 {{template "nav" "settings"}}
-{{if not .Authed}}<section class="card wide"><h2>Configurações</h2>
-{{if .HasToken}}<p class="sub">Para mudar as configurações, entre com a chave do painel.</p>
-<form class="field" method="post" action="/status/login"><input name="key" type="password" autocomplete="current-password" placeholder="Chave do painel" aria-label="Chave do painel" required><button class="primary">Entrar</button></form>
-{{else}}<p class="sub">Esta bridge não tem chave configurada, então o painel só abre no próprio computador, pelo endereço localhost.</p>{{end}}</section>
+{{if not .Authed}}<section class="card wide"><h2>[[Configurações]]</h2>
+{{if .HasToken}}<p class="sub">[[Para mudar as configurações, entre com a chave do painel.]]</p>
+<form class="field" method="post" action="/status/login"><input name="key" type="password" autocomplete="current-password" placeholder="[[Chave do painel]]" aria-label="[[Chave do painel]]" required><button class="primary">[[Entrar]]</button></form>
+{{else}}<p class="sub">[[Esta bridge não tem chave configurada, então o painel só abre no próprio computador, pelo endereço localhost.]]</p>{{end}}</section>
 {{else}}
-{{if .NewKey}}<section class="card wide result ok" role="status"><b>Nova chave do painel</b><code class="key">{{.NewKey}}</code>
-<p class="sub">Guarde agora: ela não aparece de novo. Os outros navegadores já saíram; este continua dentro.</p></section>{{end}}
+{{if .NewKey}}<section class="card wide result ok" role="status"><b>[[Nova chave do painel]]</b><code class="key">{{.NewKey}}</code>
+<p class="sub">[[Guarde agora: ela não aparece de novo. Os outros navegadores já saíram; este continua dentro.]]</p></section>{{end}}
 {{if .Flash}}<p class="flash wide{{if .FlashBad}} bad{{end}}" role="status">{{.Flash}}</p>{{end}}
 <div class="col">
-<section class="card"><div class="head"><h2>Avisos</h2><span class="badge">vale na hora</span></div>
-<form class="stack" method="post" action="/status/settings/stall"><label class="sel">Avisar quando ficar sem mensagem nova
+<section class="card"><div class="head"><h2>[[Avisos]]</h2><span class="badge">[[vale na hora]]</span></div>
+<form class="stack" method="post" action="/status/settings/stall"><label class="sel">[[Avisar quando ficar sem mensagem nova]]
 <select name="hours">{{$s := .Stall}}{{range .StallOptions}}<option value="{{.Hours}}"{{if eq .Hours $s}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
-<p class="fine">É o aviso amarelo da página inicial.</p><button>Salvar</button></form></section>
-<section class="card"><div class="head"><h2>O que a IA pode fazer</h2><span class="badge">vale na hora</span></div>
+<p class="fine">[[É o aviso amarelo da página inicial.]]</p><button>[[Salvar]]</button></form></section>
+<section class="card"><div class="head"><h2>[[O que a IA pode fazer]]</h2><span class="badge">[[vale na hora]]</span></div>
 <form class="stack" method="post" action="/status/settings/ai"><label class="opt"><input type="checkbox" name="readonly" value="1"{{if .ReadOnly}} checked{{end}}>
-<span>Somente leitura<small>A IA lê e resume, mas não envia mensagem, não arquiva e não reage.</small></span></label><button>Salvar</button></form>
-<h2>Apps conectados</h2>
-{{if not .AppsOn}}<p class="sub">Para listar e desligar o Claude e o ChatGPT por aqui, a instalação precisa informar onde o conector guarda os acessos (MCP_OAUTH_DB).</p>
-{{else if .AppsFailed}}<p class="sub">Não consegui ler os acessos do conector agora.</p>
-{{else if not .Apps}}<p class="sub">Nenhum app conectado pela internet agora.</p>
-{{else}}<ul class="apps">{{range .Apps}}<li><span>{{.Name}}<small>acesso válido até {{.Until}}</small></span>
-<form method="post" action="/status/settings/revoke"><input type="hidden" name="id" value="{{.ID}}"><button>Desligar</button></form></li>{{end}}</ul>
-<p class="fine">Desligar tira o acesso na hora; para voltar, o app pede a senha do conector de novo. Apps ligados direto neste computador não aparecem aqui.</p>{{end}}</section>
-<section class="card"><div class="head"><h2>Áudios em texto</h2><span class="badge">vale no próximo áudio</span></div>
+<span>[[Somente leitura]]<small>[[A IA lê e resume, mas não envia mensagem, não arquiva e não reage.]]</small></span></label><button>[[Salvar]]</button></form>
+<h2>[[Apps conectados]]</h2>
+{{if not .AppsOn}}<p class="sub">[[Para listar e desligar o Claude e o ChatGPT por aqui, a instalação precisa informar onde o conector guarda os acessos (MCP_OAUTH_DB).]]</p>
+{{else if .AppsFailed}}<p class="sub">[[Não consegui ler os acessos do conector agora.]]</p>
+{{else if not .Apps}}<p class="sub">[[Nenhum app conectado pela internet agora.]]</p>
+{{else}}<ul class="apps">{{range .Apps}}<li><span>{{if .Name}}{{.Name}}{{else}}[[App sem nome]]{{end}}<small>[[acesso válido até {{.Until}}]]</small></span>
+<form method="post" action="/status/settings/revoke"><input type="hidden" name="id" value="{{.ID}}"><button>[[Desligar]]</button></form></li>{{end}}</ul>
+<p class="fine">[[Desligar tira o acesso na hora; para voltar, o app pede a senha do conector de novo. Apps ligados direto neste computador não aparecem aqui.]]</p>{{end}}</section>
+<section class="card"><div class="head"><h2>[[Áudios em texto]]</h2><span class="badge">[[vale no próximo áudio]]</span></div>
 <form class="stack" method="post" action="/status/settings/audio">
-<label class="opt"><input type="checkbox" name="on" value="1"{{if .Transcribe}} checked{{end}}><span>Transcrever áudios recebidos</span></label>
-<label class="opt"><input type="checkbox" name="outgoing" value="1"{{if .Outgoing}} checked{{end}}><span>Transcrever também os que eu envio</span></label>
-<label class="sel">Idioma<select name="lang">{{$l := .Language}}{{range .Languages}}<option value="{{index . 0}}"{{if eq (index . 0) $l}} selected{{end}}>{{index . 1}}</option>{{end}}</select></label>
-{{if .KeyField}}<label class="sel">Chave do serviço de transcrição
-<input name="key" type="password" autocomplete="off" placeholder="{{if .KeySet}}Configurada. Digite só para trocar{{else}}Cole a chave aqui{{end}}"></label>
-<p class="fine">A chave nunca é mostrada.</p>{{end}}
-<p class="fine">Só tem efeito se a transcrição foi ligada na instalação.</p><button>Salvar</button></form></section>
+<label class="opt"><input type="checkbox" name="on" value="1"{{if .Transcribe}} checked{{end}}><span>[[Transcrever áudios recebidos]]</span></label>
+<label class="opt"><input type="checkbox" name="outgoing" value="1"{{if .Outgoing}} checked{{end}}><span>[[Transcrever também os que eu envio]]</span></label>
+<label class="sel">[[Idioma]]<select name="lang">{{$l := .Language}}{{range .Languages}}<option value="{{index . 0}}"{{if eq (index . 0) $l}} selected{{end}}>{{index . 1}}</option>{{end}}</select></label>
+{{if .KeyField}}<label class="sel">[[Chave do serviço de transcrição]]
+<input name="key" type="password" autocomplete="off" placeholder="{{if .KeySet}}[[Configurada. Digite só para trocar]]{{else}}[[Cole a chave aqui]]{{end}}"></label>
+<p class="fine">[[A chave nunca é mostrada.]]</p>{{end}}
+<p class="fine">[[Só tem efeito se a transcrição foi ligada na instalação.]]</p><button>[[Salvar]]</button></form></section>
 </div>
 <div class="col">
-<section class="card"><div class="head"><h2>Chave do painel</h2><span class="badge">vale na hora</span></div>
-<p class="sub">Trocar a chave tira o acesso de todos os navegadores que já entraram, menos este.</p>
-<div class="row"><form method="post" action="/status/settings/newkey"><button>Gerar nova chave</button></form>
-{{if .HasToken}}<form method="post" action="/status/settings/signout"><button>Sair de todos os navegadores</button></form>{{end}}</div></section>
-<section class="card"><h2>Só pela instalação</h2><p class="sub">Estas ficam fora da web de propósito: quem roubasse a chave do painel poderia desviar suas mensagens.</p>
-<ul class="plain"><li>Para onde a bridge avisa mensagens novas (webhook)</li><li>Endereço e porta em que a bridge atende</li><li>Endereço público do conector</li></ul></section>
-<section class="card danger"><h2>Desconectar este WhatsApp</h2><p class="sub">Desliga a bridge do seu número. As mensagens já guardadas ficam; para voltar, escaneie o QR de novo.</p>
-<details><summary>Desconectar…</summary><form class="stack" method="post" action="/status/settings/unpair" style="margin-top:12px">
-<label class="sel">Digite {{.Word}} para confirmar<input name="confirm" autocomplete="off" autocapitalize="characters" required></label>
-<button class="bad">Desconectar agora</button></form></details></section>
+<section class="card"><div class="head"><h2>[[Chave do painel]]</h2><span class="badge">[[vale na hora]]</span></div>
+<p class="sub">[[Trocar a chave tira o acesso de todos os navegadores que já entraram, menos este.]]</p>
+<div class="row"><form method="post" action="/status/settings/newkey"><button>[[Gerar nova chave]]</button></form>
+{{if .HasToken}}<form method="post" action="/status/settings/signout"><button>[[Sair de todos os navegadores]]</button></form>{{end}}</div></section>
+<section class="card"><h2>[[Só pela instalação]]</h2><p class="sub">[[Estas ficam fora da web de propósito: quem roubasse a chave do painel poderia desviar suas mensagens.]]</p>
+<ul class="plain"><li>[[Para onde a bridge avisa mensagens novas (webhook)]]</li><li>[[Endereço e porta em que a bridge atende]]</li><li>[[Endereço público do conector]]</li></ul></section>
+<section class="card danger"><h2>[[Desconectar este WhatsApp]]</h2><p class="sub">[[Desliga a bridge do seu número. As mensagens já guardadas ficam; para voltar, escaneie o QR de novo.]]</p>
+<details><summary>[[Desconectar…]]</summary><form class="stack" method="post" action="/status/settings/unpair" style="margin-top:12px">
+<label class="sel">[[Digite {{.Word}} para confirmar]]<input name="confirm" autocomplete="off" autocapitalize="characters" required></label>
+<button class="bad">[[Desconectar agora]]</button></form></details></section>
 </div>{{end}}
-<footer><span>Horários em BRT</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">Sair do painel</button></form>{{end}}</footer>
-</div></body></html>`))
+<footer><span>[[Horários em {{.Zone}}]]</span>{{if and .Authed .HasToken}}<form method="post" action="/status/logout"><button class="link">[[Sair do painel]]</button></form>{{end}}</footer>
+</div></body></html>`
 
 type stallOption struct {
 	Hours int
 	Label string
 }
 
-func (settingsView) StallOptions() []stallOption {
-	return []stallOption{{3, "3 horas"}, {6, "6 horas"}, {12, "12 horas"}, {0, "Nunca"}}
+func (v settingsView) StallOptions() []stallOption {
+	return []stallOption{{3, tr(v.Lang, "3 horas")}, {6, tr(v.Lang, "6 horas")}, {12, tr(v.Lang, "12 horas")}, {0, tr(v.Lang, "Nunca")}}
 }
