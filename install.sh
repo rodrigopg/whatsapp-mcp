@@ -190,7 +190,7 @@ success "Launch script: $LAUNCH_SCRIPT"
 
 # ── service helpers (--service) ──────────────────────────────────────────────
 bridge_already_running() {
-  curl -s --max-time 2 "http://localhost:$BRIDGE_PORT/qr" &>/dev/null && return 0
+  curl -s --max-time 2 "http://localhost:$BRIDGE_PORT/status" &>/dev/null && return 0
   pgrep -f '/whatsapp-bridge$' &>/dev/null && return 0
   return 1
 }
@@ -350,7 +350,7 @@ echo "  1. Start the bridge:"
 echo -e "     ${CYAN}$LAUNCH_SCRIPT${NC}"
 echo ""
 echo "  2. Open in your browser to scan the QR code:"
-echo -e "     ${CYAN}http://localhost:$BRIDGE_PORT/qr${NC}"
+echo -e "     ${CYAN}http://localhost:$BRIDGE_PORT/status${NC}"
 echo ""
 echo "  3. Restart Claude Desktop or Cursor"
 echo ""

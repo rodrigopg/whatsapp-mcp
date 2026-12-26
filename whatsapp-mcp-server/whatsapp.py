@@ -1,12 +1,17 @@
+import asyncio
 import logging
 import unicodedata
 from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Dict, Any
 import os
+import httpx
 import requests
 import json
+import tempfile
+import urllib.parse
 import audio
+import media_files
 import tts
 
 # This server runs over MCP's stdio transport, where stdout carries JSON-RPC
@@ -71,6 +76,10 @@ def _api_post(path: str, payload: dict, timeout: int = REQUEST_TIMEOUT) -> dict:
     except requests.RequestException:
         raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
 
+    return _bridge_json(response)
+
+
+def _bridge_json(response: requests.Response | httpx.Response) -> dict:
     if response.status_code == 401:
         raise BridgeError("Bridge authentication failed (HTTP 401); check WHATSAPP_API_AUTH_TOKEN")
     if response.status_code != 200:
@@ -187,8 +196,8 @@ def _one_line(text) -> str:
     return " ".join(str(text).split())
 
 
-def format_message(message: Message, show_chat_info: bool = True) -> None:
-    """Print a single message with consistent formatting.
+def format_message(message: Message, show_chat_info: bool = True, *, sender_name: Optional[str] = None) -> str:
+    """Format a single message, using the bridge's sender name when supplied.
 
     Text, names and reactions are written by other people. Only the first line of an entry starts with
     "[<time>]": names are kept on one line, every further line of the text starts with "  | ", and "Me"
@@ -204,13 +213,14 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
 
     content_prefix = ""
     if message.id:
-        ids = f"Message ID: {message.id} - Chat JID: {message.chat_jid}"
-        content_prefix = f"[{message.media_type} - {ids}] " if message.media_type else f"[{ids}] "
+        ids = f"Message ID: {_one_line(message.id)} - Chat JID: {_one_line(message.chat_jid)}"
+        content_prefix = f"[{_one_line(message.media_type)} - {ids}] " if message.media_type else f"[{ids}] "
 
     try:
-        sender_name = "Me"
-        if not message.is_from_me:
-            sender_name = _one_line(get_sender_name(message.sender))
+        if message.is_from_me is True:
+            sender_name = "Me"
+        else:
+            sender_name = _one_line(sender_name if sender_name is not None else get_sender_name(message.sender))
             if sender_name.casefold() == "me":
                 sender_name = f'"{sender_name}" ({_one_line(message.sender)})'
         content = "\n  | ".join((message.content or "").splitlines())
@@ -268,11 +278,16 @@ def list_messages(
         "limit": limit,
         "page": page,
     }
+    if include_context:
+        payload.update(include_context=True, context_before=context_before, context_after=context_after)
 
     result = _api_post("/messages", payload)
-    messages = [_message_from_dict(m) for m in result.get("messages", [])]
+    data = result.get("messages")
+    if not isinstance(data, list) or any(not isinstance(m, dict) for m in data):
+        raise BridgeError("Bridge returned an invalid messages response")
+    messages = [_message_from_dict(m) for m in data]
 
-    if include_context and messages:
+    if include_context and result.get("context_included") is not True and messages:
         messages_with_context = []
         context_failures = []
         for msg in messages:
@@ -284,13 +299,6 @@ def list_messages(
             except BridgeError:
                 raise
             except Exception as e:
-                # A single failed context lookup shouldn't sink the whole batch -
-                # fall back to the bare message. But unlike a genuine "not found"
-                # (which get_message_context itself distinguishes), any failure here
-                # silently degrades results the caller can't otherwise detect, so
-                # surface it in the response text instead of only a stdout print
-                # (this server runs over stdio, where stdout is the JSON-RPC channel,
-                # not a readable log).
                 context_failures.append(f"{msg.id} ({e})")
                 messages_with_context.append(msg)
 
@@ -303,6 +311,104 @@ def list_messages(
         return output
 
     return format_messages_list(messages, show_chat_info=True)
+
+
+def wait_for_messages(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait for a batch of WhatsApp messages from a synchronous script."""
+    return asyncio.run(wait_for_messages_async(
+        chat_jids=chat_jids,
+        after=after,
+        after_message_id=after_message_id,
+        debounce_seconds=debounce_seconds,
+        timeout_seconds=timeout_seconds,
+        include_from_me=include_from_me,
+        limit=limit,
+        after_chat_jid=after_chat_jid,
+    ))
+
+
+async def wait_for_messages_async(
+    chat_jids: Optional[List[str]] = None,
+    after: Optional[str] = None,
+    after_message_id: Optional[str] = None,
+    debounce_seconds: int = 15,
+    timeout_seconds: int = 300,
+    include_from_me: bool = False,
+    limit: int = 20,
+    after_chat_jid: Optional[str] = None,
+) -> str:
+    """Wait for a batch of WhatsApp messages using one cancellable bridge request."""
+    for name, value, minimum, maximum in (
+        ("timeout_seconds", timeout_seconds, 1, 600),
+        ("debounce_seconds", debounce_seconds, 0, 300),
+        ("limit", limit, 1, 50),
+    ):
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    if chat_jids:
+        if len(chat_jids) > 50:
+            raise ValueError("chat_jids must contain at most 50 entries")
+        if any(not jid.strip() for jid in chat_jids):
+            raise ValueError("chat_jids must not contain blank entries")
+
+    payload = {
+        "chat_jids": chat_jids,
+        "after": after,
+        "after_message_id": after_message_id,
+        "debounce_seconds": debounce_seconds,
+        "timeout_seconds": timeout_seconds,
+        "include_from_me": include_from_me,
+        "limit": limit,
+    }
+    if after_chat_jid is not None:
+        payload["after_chat_jid"] = after_chat_jid
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            response = await client.post(
+                f"{WHATSAPP_API_BASE_URL}/events/wait",
+                json=payload,
+                headers=_auth_headers(),
+                timeout=timeout_seconds + 15,
+            )
+    except httpx.TimeoutException:
+        raise BridgeError("Bridge request timed out") from None
+    except httpx.RequestError:
+        raise BridgeError("Bridge unavailable; check that it is running and reachable") from None
+
+    try:
+        result = _bridge_json(response)
+    except BridgeError as exc:
+        if exc.status == 404:
+            return "Update or recompile the WhatsApp bridge to support /api/events/wait (HTTP 404)."
+        if exc.status == 429:
+            return "The WhatsApp bridge reached its active watcher limit (HTTP 429). Try again after a watcher finishes."
+        raise
+
+    if result.get("success") is not True:
+        raise BridgeError("Bridge could not wait for messages")
+    messages = result.get("messages")
+    if result.get("timed_out") is True or messages == []:
+        watched = result.get("resolved_chat_jids") or chat_jids or []
+        chats = ", ".join(_one_line(jid) for jid in watched) or "all chats"
+        return f"No new messages received before timeout ({timeout_seconds}s). Watched chats: {chats}"
+    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+        raise BridgeError("Bridge returned an invalid messages response")
+    return "".join(
+        format_message(
+            _message_from_dict(message),
+            sender_name=message.get("sender_name") or message.get("sender") or "Unknown sender",
+        )
+        for message in messages
+    )
 
 
 def get_message_context(
@@ -474,91 +580,104 @@ def send_message(recipient: str, message: str, reply_to_message_id: str = "", me
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+def _send_media(recipient: str, filename: str, data: bytes, legacy_path: str) -> Tuple[bool, str]:
+    """Upload a file's bytes to the bridge (/api/send/file), so it works when the bridge runs on
+    another machine. A bridge older than this server answers 404 there and gets media_path, the
+    old way, which works only when it runs here."""
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-
-        response = requests.post(url, json=payload, headers=_auth_headers(), timeout=MEDIA_TIMEOUT)
-
-        # Check if the request was successful
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/send/file",
+            params={"recipient": recipient, "filename": filename},
+            data=data,
+            headers={**_auth_headers(), "Content-Type": "application/octet-stream"},
+            timeout=MEDIA_TIMEOUT,
+        )
+        if response.status_code == 404:
+            response = requests.post(f"{WHATSAPP_API_BASE_URL}/send", json={"recipient": recipient, "media_path": legacy_path},
+                                     headers=_auth_headers(), timeout=MEDIA_TIMEOUT)
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
     except requests.ReadTimeout:
         return False, "The bridge did not answer in time; the message may still be sent, check the chat before retrying"
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
+    except ValueError:
+        return False, "Error parsing the bridge's response"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+
+def _send_own_file(recipient: str, path: str) -> Tuple[bool, str]:
+    """Send a file this server wrote itself (converted or synthesized audio): no folder check."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return False, "The converted audio could not be read"
+    return _send_media(recipient, os.path.basename(path), data, path)
+
+
+def send_uploaded_file(recipient: str, path: str, filename: str) -> Tuple[bool, str]:
+    """Send a file the user uploaded through a web upload link (media_links), then delete it."""
+    if not recipient:
+        return False, "Recipient must be provided"
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        return _send_media(recipient, filename, data, path)
+    except OSError:
+        return False, "The uploaded file could not be read"
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+    if not recipient:
+        return False, "Recipient must be provided"
+    if not media_path:
+        return False, "Media path must be provided"
+    try:
+        data = media_files.read_outbound(media_path)
+    except media_files.MediaError as e:
+        return False, str(e)
+    return _send_media(recipient, os.path.basename(media_path), data, os.path.abspath(media_path))
+
 
 def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
-    temp_path = None
+    if not recipient:
+        return False, "Recipient must be provided"
+    if not media_path:
+        return False, "Media path must be provided"
+    # The folder check runs before ffmpeg ever opens the file: ffmpeg reads only the checked copy.
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
+        data = media_files.read_outbound(media_path)
+    except media_files.MediaError as e:
+        return False, str(e)
+    if media_path.endswith(".ogg"):
+        return _send_media(recipient, os.path.basename(media_path), data, os.path.abspath(media_path))
 
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        if not media_path.endswith(".ogg"):
-            try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-                temp_path = media_path
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-
-        response = requests.post(url, json=payload, headers=_auth_headers(), timeout=MEDIA_TIMEOUT)
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.ReadTimeout:
-        return False, "The bridge did not answer in time; the message may still be sent, check the chat before retrying"
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+    source = converted = None
+    try:
+        fd, source = tempfile.mkstemp(suffix=os.path.splitext(media_path)[1])
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            converted = audio.convert_to_opus_ogg_temp(source)
+        except Exception as e:
+            return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+        return _send_own_file(recipient, converted)
     finally:
-        if temp_path:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+        for path in (source, converted):
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 def send_voice_message(recipient: str, text: str, notice: str = "") -> Tuple[bool, str]:
     """Synthesize text to speech and send it as a WhatsApp voice message.
@@ -585,7 +704,7 @@ def send_voice_message(recipient: str, text: str, notice: str = "") -> Tuple[boo
             sent, reason = send_message(recipient, notice)
             if not sent:
                 return False, f"Notice not sent, voice message skipped: {reason}"
-        return send_audio_message(recipient, ogg_path)
+        return _send_own_file(recipient, ogg_path)
     finally:
         try:
             os.remove(ogg_path)
@@ -593,7 +712,61 @@ def send_voice_message(recipient: str, text: str, notice: str = "") -> Tuple[boo
             pass
 
 def download_media(message_id: str, chat_jid: str) -> Tuple[Optional[str], str]:
-    """Download media from a message and return the local file path.
+    """Get a message's media from the bridge and save it on this machine (media_files.download_dir),
+    wherever the bridge runs. Returns (local path or None, status message); a bridge older than
+    this server (404 on /api/download/file) gets the old call, which returns its own path."""
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/download/file",
+            json={"message_id": message_id, "chat_jid": chat_jid},
+            headers=_auth_headers(), timeout=MEDIA_TIMEOUT, stream=True,
+        )
+        try:
+            if response.status_code == 404:
+                return _download_media_on_bridge(message_id, chat_jid)
+            if response.status_code != 200:
+                return None, _download_failure(response)
+            filename = urllib.parse.unquote(response.headers.get("X-Media-Filename", ""), errors="strict")
+            path = media_files.save_download(response.iter_content(1 << 16), message_id, filename)
+        finally:
+            response.close()
+    except media_files.MediaError as e:
+        return None, str(e)
+    except requests.RequestException as e:
+        logger.warning("Download request error: %s", e)
+        return None, "Bridge unreachable"
+    except (OSError, UnicodeDecodeError) as e:
+        logger.warning("Could not save downloaded media: %s", e)
+        return None, "The media could not be saved on this machine"
+    except Exception as e:
+        logger.warning("Unexpected download error: %s", e)
+        return None, "Download failed"
+    logger.info("Media downloaded to %s", path)
+    return path, "Media downloaded successfully"
+
+
+def _download_failure(response) -> str:
+    """A short, status-based reason; never the bridge's raw text (it can carry server paths)."""
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        result = {}
+    if response.status_code == 401:
+        # Like the other bridge calls, a 401 logs the status only, never the body.
+        logger.warning("Download failed: HTTP 401")
+        return "HTTP 401 - check WHATSAPP_API_AUTH_TOKEN matches the bridge's API_AUTH_TOKEN"
+    logger.warning("Download failed: HTTP %s - %s", response.status_code, result.get("message") or response.text)
+    if response.status_code == 404:
+        return "Media not found (HTTP 404)"
+    if result.get("reason") == "media_gone":
+        return "Media is no longer available on WhatsApp's servers"
+    return "Download failed"
+
+
+def _download_media_on_bridge(message_id: str, chat_jid: str) -> Tuple[Optional[str], str]:
+    """Old bridges only: download media from a message and return the bridge's file path.
 
     Args:
         message_id: The ID of the message containing the media
@@ -628,24 +801,7 @@ def download_media(message_id: str, chat_jid: str) -> Tuple[Optional[str], str]:
             logger.info("Media downloaded successfully: %s", path)
             return path, "Media downloaded successfully"
 
-        if response.status_code == 401:
-            # Like the other bridge calls, a 401 logs the status only, never the body.
-            logger.warning("Download failed: HTTP 401")
-        else:
-            logger.warning(
-                "Download failed: HTTP %s - %s", response.status_code,
-                result.get("message") or response.text,
-            )
-        if response.status_code == 401:
-            return None, (
-                "HTTP 401 - check WHATSAPP_API_AUTH_TOKEN matches the bridge's "
-                "API_AUTH_TOKEN"
-            )
-        if response.status_code == 404:
-            return None, "Media not found (HTTP 404)"
-        if result.get("reason") == "media_gone":
-            return None, "Media is no longer available on WhatsApp's servers"
-        return None, "Download failed"
+        return None, _download_failure(response)
 
     except requests.RequestException as e:
         logger.warning("Download request error: %s", e)

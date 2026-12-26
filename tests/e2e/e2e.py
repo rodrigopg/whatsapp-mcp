@@ -41,6 +41,7 @@ MCP_READ_TOOLS = {
     "get_contact_chats", "get_last_interaction", "get_message_context", "get_group_info",
     "resolve_contact", "check_whatsapp", "get_poll_votes", "list_matters", "review_next_messages",
     "suggest_favorites", "list_favorites", "list_chase_drafts",
+    "wait_for_messages",
 }
 MCP_TOOLS = {
     "archive_chat",
@@ -92,6 +93,7 @@ MCP_TOOLS = {
     "update_group_participants",
     "update_group_settings",
     "vote_in_poll",
+    "wait_for_messages",
 }
 
 
@@ -133,6 +135,11 @@ def get(acct, path, **params):
         return r.status_code, r.json()
     except ValueError:
         return r.status_code, {"raw": r.text}
+
+
+def connected(acct):
+    """The bridge is logged in and its socket is up (the /status panel reads the same state)."""
+    return requests.get(f"http://127.0.0.1:{PORT[acct]}/healthz", timeout=10).json().get("connected") is True
 
 
 def eventually(fn, timeout=60, step=3):
@@ -199,13 +206,16 @@ class E2E(unittest.TestCase):
     def test_00_auth_guard(self):
         for acct in "ab":
             self.assertEqual(api(acct, "POST", "/chats", auth=False, json={"limit": 1}).status_code, 401)
-            self.assertEqual(requests.get(f"http://127.0.0.1:{PORT[acct]}/qr", timeout=10).status_code, 200)
+            base = f"http://127.0.0.1:{PORT[acct]}"
+            self.assertEqual(requests.get(f"{base}/status", timeout=10).status_code, 200)
+            for old in ("/", "/qr"):
+                r = requests.get(base + old, timeout=10, allow_redirects=False)
+                self.assertEqual((r.status_code, r.headers.get("Location")), (302, "/status"))
 
     def test_01_both_connected(self):
         for acct in "ab":
-            ok = eventually(lambda: "WhatsApp connected" in requests.get(
-                f"http://127.0.0.1:{PORT[acct]}/qr", timeout=10).text, timeout=90)
-            self.assertTrue(ok, f"account {acct} not connected (scan its QR at /qr)")
+            ok = eventually(lambda: connected(acct), timeout=90)
+            self.assertTrue(ok, f"account {acct} not connected (scan its QR at /status)")
 
     def test_01b_healthz(self):
         # After test_01: /healthz only turns 200 once the socket is up, so poll instead of asserting at startup.
@@ -401,6 +411,21 @@ class E2E(unittest.TestCase):
         self.assertEqual(got["media_type"], "audio")
         self.assertGreater(os.path.getsize(path), 500)
 
+    def test_11b_bytes_over_the_api(self):
+        """The routes an MCP server on another machine uses: the file goes up and comes back as bytes, no paths."""
+        before = set(self._media_ids())
+        time.sleep(SEND_GAP)
+        r = api("a", "POST", "/send/file", data=PNG,
+                params={"recipient": PHONE["b"], "filename": f"{TAG}-upload.png", "message": f"{TAG} upload"})
+        self.assertEqual(r.status_code, 200, r.text)
+        got = eventually(lambda: next((m for i, m in self._media_ids().items()
+                                       if i not in before and m["media_type"] == "image" and not m["is_from_me"]), None))
+        self.assertTrue(got, "B did not receive the uploaded image")
+        r = api("b", "POST", "/download/file", json={"message_id": got["id"], "chat_jid": got["chat_jid"]})
+        self.assertEqual(r.status_code, 200, r.text[:200])
+        self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hashlib.sha256(r.content).hexdigest(), hashlib.sha256(PNG).hexdigest(), "downloaded bytes differ")
+
     # ---- 12 reads --------------------------------------------------------------
     def test_12_read_endpoints(self):
         chat_a, chat_b, m = self.need("a_chat_b"), self.need("b_chat_a"), self.need("b_msg")
@@ -516,8 +541,7 @@ class E2E(unittest.TestCase):
     # ---- 15 restart persistence ---------------------------------------------------
     def test_15_restart_keeps_session(self):
         restart("a")
-        ok = eventually(lambda: "WhatsApp connected" in requests.get(
-            f"http://127.0.0.1:{PORT['a']}/qr", timeout=10).text, timeout=90)
+        ok = eventually(lambda: connected("a"), timeout=90)
         self.assertTrue(ok, "A asked for a new QR after restart")
         code, d = post("a", "/chats", {"limit": 5})
         self.assertTrue(code == 200 and d["chats"], "history lost after restart")
