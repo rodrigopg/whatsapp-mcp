@@ -25,6 +25,7 @@ type statusInfo struct {
 	Connected bool
 	Account   string // last digits of the paired account (maskAccount), empty when not paired
 	QR        []byte // PNG of the pairing QR while waiting for a scan, nil otherwise
+	QRGap     bool   // a QR cycle ended unused and the next has not started
 	Uptime    string
 	Messages  int
 	LastMsg   string // newest stored message, BRT; a stale value with Connected=true means the DB stopped recording

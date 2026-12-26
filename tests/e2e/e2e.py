@@ -41,6 +41,7 @@ MCP_READ_TOOLS = {
     "get_contact_chats", "get_last_interaction", "get_message_context", "get_group_info",
     "resolve_contact", "check_whatsapp", "get_poll_votes", "list_matters", "review_next_messages",
     "suggest_favorites", "list_favorites", "list_chase_drafts",
+    "wait_for_messages",
 }
 MCP_TOOLS = {
     "archive_chat",
@@ -92,6 +93,7 @@ MCP_TOOLS = {
     "update_group_participants",
     "update_group_settings",
     "vote_in_poll",
+    "wait_for_messages",
 }
 
 
