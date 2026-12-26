@@ -66,7 +66,7 @@ então isso passou a ser suportado sem inventar nada além do que já existia:
 
 ## Build
 
-- `cd whatsapp-bridge && go build -tags sqlite_fts5 -o whatsapp-bridge .` — recompilar após mudar main.go (binário stale não tem fixes). Sem a tag, busca de mensagens usa LIKE; com FTS5, o índice é preenchido em background e a busca usa LIKE até ele ficar completo.
+- `cd whatsapp-bridge && go build -tags sqlite_fts5 -o whatsapp-bridge .` — recompilar após mudar main.go (binário stale não tem fixes). Sem a tag a busca de mensagens dá os mesmos resultados, só mais devagar (sem o índice FTS5).
 - `go run main.go` = dev (binário temp em /var/folders, morre ao fechar terminal). Loga no terminal, NÃO em arquivo → recover_audios não funciona com go run.
 - The binary has no `--version`: running it to check starts a real bridge and creates a `store/` in the current folder. Use `go version <binary>` (Go toolchain) or compare checksums.
 - Matar órfãos de porta: `lsof -ti TCP:${WHATSAPP_BRIDGE_PORT:-8080} | xargs kill`. `go run` spawna child `main` que sobrevive ao kill do pai.

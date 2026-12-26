@@ -10,7 +10,7 @@ import (
 	sqlite3 "github.com/mattn/go-sqlite3"
 )
 
-func TestFTSInitWaitsForConcurrentWriter(t *testing.T) {
+func TestMessageIndexInitWaitsForConcurrentWriter(t *testing.T) {
 	for _, journal := range []string{"DELETE", "WAL"} {
 		t.Run(journal, func(t *testing.T) {
 			dsn := filepath.Join(t.TempDir(), "messages.db") + "?_busy_timeout=2000"
@@ -21,7 +21,7 @@ func TestFTSInitWaitsForConcurrentWriter(t *testing.T) {
 			defer writer.Close()
 			if _, err := writer.Exec(`PRAGMA journal_mode=` + journal + `;
 				CREATE TABLE messages (content TEXT);
-				INSERT INTO messages VALUES ('original');` + messageFTSStateSchema); err != nil {
+				INSERT INTO messages VALUES ('original');`); err != nil {
 				t.Fatal(err)
 			}
 			db, err := sql.Open("sqlite3", dsn)
@@ -58,17 +58,17 @@ func TestFTSInitWaitsForConcurrentWriter(t *testing.T) {
 			}
 			result := make(chan error, 1)
 			go func() {
-				_, err := initMessageFTS(db)
+				_, err := initMessageIndex(db)
 				result <- err
 			}()
 			select {
 			case <-begun:
 			case <-time.After(5 * time.Second):
-				t.Fatal("FTS initialization did not begin")
+				t.Fatal("index initialization did not begin")
 			}
 			select {
 			case err := <-result:
-				t.Fatalf("FTS initialization returned before writer committed: %v", err)
+				t.Fatalf("index initialization returned before writer committed: %v", err)
 			case <-time.After(100 * time.Millisecond):
 			}
 			if err := tx.Commit(); err != nil {
@@ -77,10 +77,10 @@ func TestFTSInitWaitsForConcurrentWriter(t *testing.T) {
 			select {
 			case err := <-result:
 				if err != nil {
-					t.Fatalf("FTS initialization after writer commit: %v", err)
+					t.Fatalf("index initialization after writer commit: %v", err)
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("FTS initialization did not finish")
+				t.Fatal("index initialization did not finish")
 			}
 			var content string
 			if err := db.QueryRow(`SELECT content FROM messages`).Scan(&content); err != nil || content != "transcribed" {

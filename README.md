@@ -70,13 +70,13 @@ WhatsApp has been migrating contacts from phone-based JIDs (`+55...@s.whatsapp.n
 
 ### Message text search
 
-`list_messages(query=...)` uses a local FTS5 index when SQLite supports it. The installer and Docker image build with `-tags sqlite_fts5`; for manual builds, run `go build -tags sqlite_fts5 -o whatsapp-bridge .` inside `whatsapp-bridge/`. A plain `go build` still works and keeps the existing accent-insensitive LIKE search.
+`list_messages(query=...)` finds messages containing the query text anywhere, ignoring case and Latin accents: `sao` matches `São Paulo` and `teria` matches `cafeteria`. `%` and `_` are wildcards.
 
-FTS5 finds messages containing every word of the query as the start of a word, ignoring case and Latin accents: `cafe sao` matches `Café São` and `cafeteria em São Paulo`, but `teria` does not match `cafeteria`. Quotes, `OR`, `NOT`, `*` and other FTS syntax are treated as text, not search operators; punctuation separates words. All date, sender, chat and pagination filters still apply, with newest messages first. LIKE retains substring matching and its `%`/`_` wildcards.
+A local FTS5 trigram index makes this faster on long histories. It only picks the messages worth checking; the same LIKE as before decides what matches, so results do not depend on the index. Queries without three consecutive characters between wildcards, and very common words, are answered by LIKE alone.
 
-Existing history is indexed in the background in transactions of up to 500 messages, with 25 ms pauses between batches. Search uses LIKE until the entire index is ready; interrupted backfills resume on restart. Transcriptions in `messages.content`, edits, LID merges and local deletions update the index automatically. Starting a binary without FTS5 disables the index triggers; the next FTS5-capable start rebuilds the index in the background. No re-sync or manual migration is needed.
+The index needs a bridge built with `-tags sqlite_fts5`, as the installer and the Docker image do; for manual builds, run `go build -tags sqlite_fts5 -o whatsapp-bridge .` inside `whatsapp-bridge/`. A plain `go build` works the same, only without the speed-up.
 
-Going back to a bridge version from before FTS search: that version does not know the index, and every write to `messages.db` fails with `no such module: fts5` while the index triggers exist. With the bridge stopped, drop them first: `sqlite3 store/messages.db 'DROP TRIGGER IF EXISTS messages_fts_insert; DROP TRIGGER IF EXISTS messages_fts_update; DROP TRIGGER IF EXISTS messages_fts_delete;'`. The index tables can stay; a later FTS5 start rebuilds the index.
+Existing history is indexed in the background in batches of up to 500 messages, and an interrupted run resumes on restart. Triggers note every new, edited, transcribed, merged or deleted message in an ordinary table, and the bridge updates the index from it every few seconds; until then those messages are checked directly. The triggers do not use FTS5, so you can go back to an older bridge at any time without touching `messages.db`; the index catches up when you return.
 
 ### Contact name display
 - New `senders` table in `messages.db` stores `full_name`, `push_name`, `business_name` per sender

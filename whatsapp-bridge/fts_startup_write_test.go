@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// The startup FTS backfill writes while the first messages arrive; a deferred
+// The indexer writes while the first messages arrive; a deferred
 // transaction in StoreMessage got SQLITE_BUSY without waiting out busy_timeout.
-func TestStoreMessageDuringStartupBackfill(t *testing.T) {
+func TestStoreMessageDuringIndexing(t *testing.T) {
 	for i := 0; i < 400; i++ {
 		s := setupChatStore(t)
 		at := time.Unix(100, 0)

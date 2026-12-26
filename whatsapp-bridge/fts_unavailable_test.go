@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestFTSUnavailable(t *testing.T) {
+func TestSearchWithoutFTS5(t *testing.T) {
 	var s *MessageStore
 	if dir := os.Getenv("WA_FTS_TEST_DIR"); dir != "" {
 		t.Chdir(dir)
@@ -22,8 +22,8 @@ func TestFTSUnavailable(t *testing.T) {
 		s = setupChatStore(t)
 		seedChatWithLastMessage(t, s.db, "111@s.whatsapp.net", "Test", "obsolete", "111", false, ts("2026-10-01T08:00:00Z"))
 	}
-	if ready, err := messageFTSReady(s.db); err != nil || ready {
-		t.Fatalf("untagged FTS ready = %v, %v", ready, err)
+	if narrows, err := messageIndexNarrows(s.db, trigramQuery("cafe")); err != nil || narrows {
+		t.Fatalf("untagged index narrows = %v, %v", narrows, err)
 	}
 	mustExec(t, s, `UPDATE messages SET content = 'transcribed café' WHERE id = 'msg1'`)
 	readMessage(t, s.db, "111@s.whatsapp.net", "late", "111", "2026-10-01T08:00:00Z", false)
