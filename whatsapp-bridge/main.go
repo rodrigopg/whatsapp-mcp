@@ -54,7 +54,9 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db          *sql.DB
+	indexCancel context.CancelFunc
+	indexDone   chan struct{}
 }
 
 // Initialize message store
@@ -65,7 +67,7 @@ func NewMessageStore() (*MessageStore, error) {
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -133,6 +135,11 @@ func NewMessageStore() (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
+	indexAvailable, err := initMessageIndex(db)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to initialize message search: %v", err)
+	}
 	if err := removeStatusBroadcast(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to remove status broadcast: %v", err)
@@ -146,11 +153,19 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to repair history senders: %v", err)
 	}
 
-	return &MessageStore{db: db}, nil
+	messageStore := &MessageStore{db: db}
+	if indexAvailable {
+		messageStore.startMessageIndexer()
+	}
+	return messageStore, nil
 }
 
 // Close the database connection
 func (store *MessageStore) Close() error {
+	if store.indexCancel != nil {
+		store.indexCancel()
+		<-store.indexDone
+	}
 	return store.db.Close()
 }
 
@@ -2335,7 +2350,7 @@ func writeJSON(w http.ResponseWriter, v interface{}) {
 // messageStore.db (which uses the plain "sqlite3" driver) to avoid touching
 // the existing write path.
 func openUnaccentMessagesDB() (*sql.DB, error) {
-	return sql.Open("sqlite3_unaccent", "file:store/messages.db?_foreign_keys=on")
+	return sql.Open("sqlite3_unaccent", "file:store/messages.db?_foreign_keys=on&_txlock=immediate")
 }
 
 // openStoreDBReadOnly opens a read-only connection to whatsmeow's own
@@ -2781,6 +2796,23 @@ func parseISODate(s string) (time.Time, error) {
 }
 
 func listMessages(db *sql.DB, req MessagesRequest) (MessagesResponse, error) {
+	var match string
+	if req.Query != nil && *req.Query != "" {
+		match = trigramQuery(*req.Query)
+	}
+	if match != "" {
+		narrows, err := messageIndexNarrows(db, match)
+		if err != nil {
+			return MessagesResponse{}, err
+		}
+		if !narrows {
+			match = ""
+		}
+	}
+	return listMessagesWithSearch(db, req, match)
+}
+
+func listMessagesWithSearch(db *sql.DB, req MessagesRequest, match string) (MessagesResponse, error) {
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 20
@@ -2826,6 +2858,11 @@ func listMessages(db *sql.DB, req MessagesRequest) (MessagesResponse, error) {
 		params = append(params, *req.ChatJID)
 	}
 	if req.Query != nil && *req.Query != "" {
+		// The index only narrows the rows; LIKE decides, so results are the same with and without it.
+		if match != "" {
+			whereClauses = append(whereClauses, "messages.rowid IN ("+messageIndexCandidates+")")
+			params = append(params, match)
+		}
 		whereClauses = append(whereClauses, "unaccent(messages.content) LIKE unaccent(?)")
 		params = append(params, "%"+*req.Query+"%")
 	}

@@ -68,6 +68,16 @@ WhatsApp has been migrating contacts from phone-based JIDs (`+55...@s.whatsapp.n
 - `resolveToPN` in the Go bridge normalizes LID→PN at write time so the same contact never splits across two `chat_jid` values
 - `migrateLIDChats` runs at startup and merges any existing `@lid` chat rows into their `@s.whatsapp.net` equivalents (transactional, idempotent)
 
+### Message text search
+
+`list_messages(query=...)` finds messages containing the query text anywhere, ignoring case and Latin accents: `sao` matches `São Paulo` and `teria` matches `cafeteria`. `%` and `_` are wildcards.
+
+A local FTS5 trigram index makes this faster on long histories. It only picks the messages worth checking; the same LIKE as before decides what matches, so results do not depend on the index. Queries without three consecutive characters between wildcards, and very common words, are answered by LIKE alone.
+
+The index needs a bridge built with `-tags sqlite_fts5`, as the installer and the Docker image do; for manual builds, run `go build -tags sqlite_fts5 -o whatsapp-bridge .` inside `whatsapp-bridge/`. A plain `go build` works the same, only without the speed-up.
+
+Existing history is indexed in the background in batches of up to 500 messages, and an interrupted run resumes on restart. Triggers note every new, edited, transcribed, merged or deleted message in an ordinary table, and the bridge updates the index from it every few seconds; until then those messages are checked directly. The triggers do not use FTS5, so you can go back to an older bridge at any time without touching `messages.db`; the index catches up when you return.
+
 ### Contact name display
 - New `senders` table in `messages.db` stores `full_name`, `push_name`, `business_name` per sender
 - `SyncAllContacts` bulk-upserts the whatsmeow contact store into `senders` on connect and after each history sync
@@ -115,7 +125,7 @@ Optional, for both engines:
 Voice notes **you sent** are skipped by default (an API engine would otherwise upload audio you never asked to transcribe). Set `TRANSCRIBE_OUTGOING=1` to include them, e.g. for `/whats:clone`, which reads transcripts of your own audio.
 
 **Where these vars must live** depends on how the bridge starts — the 5-minute sweep inherits the bridge process's environment, *not* your interactive shell's:
-- **`go run main.go` / running `./whatsapp-bridge` by hand** — `export` them in the same shell first, or prefix the command.
+- **`go run -tags sqlite_fts5 .` / running `./whatsapp-bridge` by hand** — `export` them in the same shell first, or prefix the command.
 - **`start-bridge.sh` (from `install.sh`) or macOS launchd auto-start** — `export` in your shell will **not** reach launchd. Instead create `~/.whatsapp-mcp/transcription.env` with the vars (one `export VAR=value` per line); `start-bridge.sh` sources it, so both the manual launcher and launchd pick them up.
 
 Once an engine is configured: new voice messages become searchable within ~5 minutes, and **`list_messages` matches their transcribed text** like any other message.
@@ -124,7 +134,7 @@ When installed as a Claude Code plugin, run the backfill/recovery scripts from `
 
 The backfill/recovery scripts are separate processes that read the engine vars from *their own* shell — so `source ~/.whatsapp-mcp/transcription.env` (or re-`export` the vars) in the shell you run them from; the `transcription.env` you set up for the bridge does not reach them automatically. Then, from `whatsapp-mcp-server/`:
 - **`python3 transcribe.py`** — backfill existing audios that are still downloadable.
-- **`python3 recover_audios.py`** — for audios that expired from WhatsApp's CDN (shown as `[áudio indisponível…]`); requires your **phone online**. This one scrapes the bridge's log to confirm each re-upload, so the bridge must be logging to a *file* and `WHATSAPP_BRIDGE_LOG` must point at it (a foreground `go run main.go` logs to the terminal, not a file). With the `install.sh` launchd setup the log is at `~/.whatsapp-mcp/bridge.log`, so run `WHATSAPP_BRIDGE_LOG=~/.whatsapp-mcp/bridge.log python3 recover_audios.py`.
+- **`python3 recover_audios.py`** — for audios that expired from WhatsApp's CDN (shown as `[áudio indisponível…]`); requires your **phone online**. This one scrapes the bridge's log to confirm each re-upload, so the bridge must be logging to a *file* and `WHATSAPP_BRIDGE_LOG` must point at it (a foreground `go run -tags sqlite_fts5 .` logs to the terminal, not a file). With the `install.sh` launchd setup the log is at `~/.whatsapp-mcp/bridge.log`, so run `WHATSAPP_BRIDGE_LOG=~/.whatsapp-mcp/bridge.log python3 recover_audios.py`.
 
 ### Open matters, favorites and the morning summary
 
@@ -419,7 +429,8 @@ env = { WHATSAPP_BRIDGE_PORT = "8080" }
 
    ```bash
    cd whatsapp-bridge
-   go run main.go
+   go build -tags sqlite_fts5 -o whatsapp-bridge .
+   ./whatsapp-bridge
    ```
 
    On first run, open **http://localhost:8080/status** in your browser and scan the QR code with WhatsApp (Settings → Linked Devices → Link a Device). The page refreshes itself every 10 s, so a new code shows up on its own. Opened on the phone itself, use "Conectar pelo número" on the same page instead.
@@ -454,7 +465,8 @@ env = { WHATSAPP_BRIDGE_PORT = "8080" }
 ```bash
 cd whatsapp-bridge
 go env -w CGO_ENABLED=1
-go run main.go
+go build -tags sqlite_fts5 -o whatsapp-bridge.exe .
+./whatsapp-bridge.exe
 ```
 
 ---
